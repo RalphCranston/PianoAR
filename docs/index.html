@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0d131a" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+  <title>PianoAR — Mixed Reality Piano Learning</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #0b1118;
+      color: #e6f6ff;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    canvas {
+      display: block;
+    }
+    #overlay {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-start;
+      align-items: flex-start;
+      padding: 16px;
+      z-index: 10;
+    }
+    .card {
+      pointer-events: auto;
+      width: 390px;
+      max-width: calc(100vw - 32px);
+      background: rgba(10, 18, 28, 0.88);
+      border: 1px solid rgba(56, 232, 255, 0.42);
+      border-radius: 14px;
+      padding: 14px 16px;
+      backdrop-filter: blur(10px);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 18px;
+      letter-spacing: 0.06em;
+      color: #5ee6ff;
+    }
+    .badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: rgba(56, 232, 255, 0.14);
+      border: 1px solid rgba(56, 232, 255, 0.35);
+      color: #9ceeff;
+    }
+    .row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      margin-top: 10px;
+    }
+    .row-between {
+      justify-content: space-between;
+    }
+    label.field-label {
+      display: block;
+      font-size: 12px;
+      color: #9dc2d6;
+      margin-top: 10px;
+      margin-bottom: 4px;
+    }
+    select, button, input[type="range"] {
+      font: inherit;
+    }
+    select {
+      flex: 1;
+      min-width: 0;
+      background: #131f2e;
+      color: #e6f6ff;
+      border: 1px solid rgba(130, 192, 230, 0.35);
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 13px;
+    }
+    button {
+      cursor: pointer;
+      border: 1px solid rgba(130, 192, 230, 0.35);
+      background: #172739;
+      color: #eaf7ff;
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 13px;
+      font-weight: 600;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    button:hover:not(:disabled) {
+      background: #20364f;
+      border-color: rgba(94, 230, 255, 0.7);
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    button.primary {
+      width: 100%;
+      margin-top: 12px;
+      padding: 10px 14px;
+      background: linear-gradient(135deg, #1094b8, #1968d8);
+      border-color: rgba(114, 242, 255, 0.7);
+      font-size: 14px;
+    }
+    button.primary:hover:not(:disabled) {
+      background: linear-gradient(135deg, #17add6, #2478ee);
+    }
+    .slider-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .slider-wrap input[type="range"] {
+      flex: 1;
+      accent-color: #38e8ff;
+    }
+    .val {
+      min-width: 54px;
+      text-align: right;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      color: #bfe9ff;
+    }
+    .time-text {
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      color: #9ec2d8;
+    }
+    .legend {
+      display: flex;
+      gap: 14px;
+      margin-top: 10px;
+      font-size: 11px;
+      color: #a9c7d9;
+    }
+    .dot {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 2px;
+      margin-right: 5px;
+      vertical-align: middle;
+    }
+    .hint {
+      margin: 8px 0 0;
+      font-size: 11px;
+      color: #82a7bd;
+      line-height: 1.4;
+    }
+    .error-msg {
+      margin-top: 8px;
+      font-size: 12px;
+      color: #ff8c9e;
+      white-space: pre-wrap;
+    }
+  </style>
+  <script type="module" crossorigin src="./assets/index-NwM7XUsV.js"></script>
+</head>
+<body>
+  <div id="overlay">
+    <div class="card">
+      <div class="header">
+        <h1>PianoAR</h1>
+        <span id="xrStatusBadge" class="badge">Checking WebXR...</span>
+      </div>
+
+      <label class="field-label" for="songSelect">MIDI Song</label>
+      <div class="row" style="margin-top: 0;">
+        <select id="songSelect"></select>
+        <button id="btnAddMidi" type="button" title="Load .mid files from device">Add MIDI</button>
+        <input id="midiFileInput" type="file" accept=".mid,.midi" multiple hidden />
+      </div>
+
+      <div class="row">
+        <button id="btnPlayPause" type="button">Play</button>
+        <button id="btnRestart" type="button">Restart</button>
+        <span id="timeLabel" class="time-text" style="margin-left: auto;">0:00 / 0:00</span>
+      </div>
+
+      <div class="slider-wrap" style="margin-top: 8px;">
+        <input id="seekSlider" type="range" min="-2" max="60" step="0.05" value="-2" />
+      </div>
+
+      <label class="field-label" for="speedSlider">Playback Speed</label>
+      <div class="slider-wrap">
+        <input id="speedSlider" type="range" min="25" max="125" step="5" value="100" />
+        <span id="speedValue" class="val">100%</span>
+      </div>
+
+      <label class="field-label" for="tiltSlider">Highway Tilt (Guitar Hero ↔ Vertical)</label>
+      <div class="slider-wrap">
+        <input id="tiltSlider" type="range" min="10" max="90" step="1" value="65" />
+        <span id="tiltValue" class="val">65°</span>
+      </div>
+
+      <div class="row row-between" style="margin-top: 10px;">
+        <label style="font-size: 12px; color: #cce5f2; display: flex; align-items: center; gap: 6px; cursor: pointer;">
+          <input id="audioCheckbox" type="checkbox" checked />
+          Reference Audio Synth
+        </label>
+        <span id="songMeta" class="time-text">88 Keys</span>
+      </div>
+
+      <div class="legend">
+        <span><i class="dot" style="background:#38e8ff;"></i>Right Hand</span>
+        <span><i class="dot" style="background:#ffaa33;"></i>Left Hand</span>
+      </div>
+
+      <button id="btnEnterAR" class="primary" type="button">Enter Mixed Reality (Quest 3S)</button>
+      <p class="hint">Desktop shortcuts: <b>Space</b> Play/Pause, <b>R</b> Restart, Right-drag Orbit.</p>
+      <div id="errorBox" class="error-msg" hidden></div>
+    </div>
+  </div>
+
+</body>
+</html>

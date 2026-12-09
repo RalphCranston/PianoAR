@@ -1,0 +1,20 @@
+{
+  "name": "piano-ar",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "scan:songs": "node scripts/build-songs.mjs",
+    "dev": "node scripts/build-songs.mjs && vite --host",
+    "build": "node scripts/build-songs.mjs && vite build",
+    "build:pages": "node scripts/build-songs.mjs && vite build --outDir docs && touch docs/.nojekyll",
+    "preview": "vite preview --host"
+  },
+  "dependencies": {
+    "@tonejs/midi": "^2.0.28",
+    "three": "^0.174.0"
+  },
+  "devDependencies": {
+    "vite": "^6.2.0"
+  }
+}

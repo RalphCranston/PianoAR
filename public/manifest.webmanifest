@@ -1,0 +1,19 @@
+{
+  "name": "PianoAR",
+  "short_name": "PianoAR",
+  "description": "Mixed Reality Piano Learning Assistant for Meta Quest",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "landscape",
+  "background_color": "#0d131a",
+  "theme_color": "#0d131a",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

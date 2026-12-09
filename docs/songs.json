@@ -1,0 +1,17 @@
+[
+  {
+    "id": "builtin:01-c-major-warmup.mid",
+    "title": "C Major Warmup",
+    "file": "./songs/01-c-major-warmup.mid"
+  },
+  {
+    "id": "builtin:02-twinkle-twinkle.mid",
+    "title": "Twinkle Twinkle",
+    "file": "./songs/02-twinkle-twinkle.mid"
+  },
+  {
+    "id": "builtin:03-fur-elise-opening.mid",
+    "title": "Fur Elise Opening",
+    "file": "./songs/03-fur-elise-opening.mid"
+  }
+]
