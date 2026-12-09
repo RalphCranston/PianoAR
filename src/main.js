@@ -93,6 +93,7 @@ const btnAddMidi = document.getElementById('btnAddMidi');
 const midiFileInput = document.getElementById('midiFileInput');
 const btnPlayPause = document.getElementById('btnPlayPause');
 const btnRestart = document.getElementById('btnRestart');
+const btnToggleAlign = document.getElementById('btnToggleAlign');
 const timeLabel = document.getElementById('timeLabel');
 const seekSlider = document.getElementById('seekSlider');
 const speedSlider = document.getElementById('speedSlider');
@@ -158,6 +159,10 @@ const calibrator = new Calibrator(scene, pianoGroup, (newWidth) => {
   noteHighway.setWidth(newWidth);
 });
 
+function syncAlignButtonLabel() {
+  btnToggleAlign.textContent = calibrator.active ? 'Hide Ghost' : 'Ghost Keys';
+}
+
 const xrPanel = new XRPanel({
   onTogglePlay: () => {
     playback.togglePlay();
@@ -176,8 +181,28 @@ const xrPanel = new XRPanel({
     audioCheckbox.checked = playback.audioEnabled;
   },
   onToggleCalibrate: () => {
-    if (calibrator.active) calibrator.cancel();
+    if (calibrator.active) calibrator.finish();
     else calibrator.start();
+    syncAlignButtonLabel();
+  },
+  onNudgePos: (dx, dy, dz) => calibrator.nudgePosition(dx, dy, dz),
+  onNudgeYaw: (deg) => calibrator.nudgeYaw(deg),
+  onNudgeWidth: (dw) => {
+    calibrator.nudgeWidth(dw);
+    desktopPiano.setWidth(calibrator.width);
+    noteHighway.setWidth(calibrator.width);
+  },
+  onResetWidth: () => {
+    calibrator.resetWidth();
+    desktopPiano.setWidth(calibrator.width);
+    noteHighway.setWidth(calibrator.width);
+  },
+  onBringHere: () => {
+    calibrator.bringInFrontOfCamera(renderer.xr.getCamera());
+  },
+  onFinishAlign: () => {
+    calibrator.finish();
+    syncAlignButtonLabel();
   },
 });
 pianoGroup.add(xrPanel.group);
@@ -266,6 +291,12 @@ btnRestart.addEventListener('click', () => {
   updateDesktopControls();
 });
 
+btnToggleAlign.addEventListener('click', () => {
+  if (calibrator.active) calibrator.finish();
+  else calibrator.start();
+  syncAlignButtonLabel();
+});
+
 seekSlider.addEventListener('input', () => {
   playback.seek(Number(seekSlider.value));
   updateDesktopControls();
@@ -301,6 +332,14 @@ window.addEventListener('keydown', (e) => {
 // ============================================================================
 const controllers = [];
 const hands = [];
+const handStates = [
+  { grabbing: false, pinching: false },
+  { grabbing: false, pinching: false },
+];
+const controllerStates = [
+  { grabbing: false, mode: null, rayDistance: 0 },
+  { grabbing: false, mode: null, rayDistance: 0 },
+];
 const handTipMarkers = [];
 
 const rayLineGeo = new THREE.BufferGeometry().setFromPoints([
@@ -313,27 +352,10 @@ const _rayOrigin = new THREE.Vector3();
 const _rayDir = new THREE.Vector3();
 const _rayQuat = new THREE.Quaternion();
 const _tipWorldPos = new THREE.Vector3();
+const _thumbWorldPos = new THREE.Vector3();
+const _pinchMidPos = new THREE.Vector3();
 const _ctrlWorldPos = new THREE.Vector3();
-
-function getBestCalibrationPoint(inputSource, controller) {
-  if (inputSource?.hand) {
-    const tip = inputSource.hand.get('index-finger-tip');
-    // Match against XRHand object for world position
-    for (const handObj of hands) {
-      const joint = handObj.joints?.['index-finger-tip'];
-      if (joint && joint.visible) {
-        joint.getWorldPosition(_tipWorldPos);
-        return _tipWorldPos.clone();
-      }
-    }
-    if (tip) {
-      controller.getWorldPosition(_ctrlWorldPos);
-      return _ctrlWorldPos.clone();
-    }
-  }
-  controller.getWorldPosition(_ctrlWorldPos);
-  return _ctrlWorldPos.clone();
-}
+const _rayTargetPos = new THREE.Vector3();
 
 for (let i = 0; i < 2; i++) {
   const ctrl = renderer.xr.getController(i);
@@ -349,18 +371,43 @@ for (let i = 0; i < 2; i++) {
 
   ctrl.addEventListener('selectstart', (ev) => {
     if (!currentSession) return;
-    const inputSource = ev.data;
-
-    if (calibrator.active) {
-      const pt = getBestCalibrationPoint(inputSource, ctrl);
-      calibrator.capturePoint(pt);
-      return;
-    }
+    // If this select came from hand-tracking transient pinch, let direct hand pinch handle grab
+    // while still allowing ray-clicks on the floating XRPanel!
+    const isHandSource = Boolean(ev.data?.hand);
 
     ctrl.getWorldPosition(_rayOrigin);
     ctrl.getWorldQuaternion(_rayQuat);
     _rayDir.set(0, 0, -1).applyQuaternion(_rayQuat).normalize();
-    xrPanel.handleSelect(_rayOrigin, _rayDir);
+
+    if (xrPanel.handleSelect(_rayOrigin, _rayDir)) {
+      return;
+    }
+
+    if (calibrator.active && !isHandSource) {
+      const near = calibrator.findNearestHandle(_rayOrigin, 0.11);
+      if (near) {
+        calibrator.beginGrab(near.handleId, _rayOrigin, `ctrl-${i}`, null);
+        controllerStates[i].grabbing = true;
+        controllerStates[i].mode = 'direct';
+        return;
+      }
+
+      const hit = calibrator.raycastHandle(_rayOrigin, _rayDir);
+      if (hit) {
+        calibrator.beginGrab(hit.handleId, hit.point, `ctrl-${i}`, hit.distance);
+        controllerStates[i].grabbing = true;
+        controllerStates[i].mode = 'ray';
+        controllerStates[i].rayDistance = hit.distance;
+      }
+    }
+  });
+
+  ctrl.addEventListener('selectend', () => {
+    if (controllerStates[i].grabbing) {
+      calibrator.endGrab(`ctrl-${i}`);
+      controllerStates[i].grabbing = false;
+      controllerStates[i].mode = null;
+    }
   });
 
   controllers.push({ ctrl, rayLine });
@@ -375,7 +422,7 @@ for (let i = 0; i < 2; i++) {
     new THREE.MeshBasicMaterial({
       color: 0x72f2ff,
       transparent: true,
-      opacity: 0.85,
+      opacity: 0.88,
     })
   );
   marker.visible = false;
@@ -422,7 +469,8 @@ btnEnterAR.addEventListener('click', async () => {
 
     session.addEventListener('end', () => {
       currentSession = null;
-      calibrator.cancel();
+      calibrator.finish();
+      syncAlignButtonLabel();
       desktopPiano.setVisible(true);
       xrPanel.setVisible(false);
       pianoGroup.position.set(0, 0, 0);
@@ -430,6 +478,8 @@ btnEnterAR.addEventListener('click', async () => {
       renderer.setClearColor(0x0b1118, 1);
       overlayEl.style.display = 'flex';
       handTipMarkers.forEach((m) => { m.visible = false; });
+      handStates.forEach((s) => { s.grabbing = false; s.pinching = false; });
+      controllerStates.forEach((s) => { s.grabbing = false; s.mode = null; });
       playback.setAudioEnabled(audioCheckbox.checked);
     });
 
@@ -445,6 +495,8 @@ btnEnterAR.addEventListener('click', async () => {
     // Default initial tabletop/piano placement in front of standing/seated player
     pianoGroup.position.set(0, 0.74, -0.58);
     pianoGroup.rotation.set(0, 0, 0);
+    calibrator.start();
+    syncAlignButtonLabel();
 
     // Mute reference synth by default in AR over acoustic piano (toggleable on XRPanel)
     playback.setAudioEnabled(false);
@@ -467,51 +519,99 @@ window.addEventListener('resize', () => {
 
 function updateXRInputs(nowMs) {
   let hoveredBtn = null;
-  let hasHandTip = false;
+  let hoveredHandle = null;
 
   for (let i = 0; i < hands.length; i++) {
     const hand = hands[i];
+    const hState = handStates[i];
     const marker = handTipMarkers[i];
     const tipJoint = hand.joints?.['index-finger-tip'];
+    const thumbJoint = hand.joints?.['thumb-tip'];
 
     if (tipJoint && tipJoint.visible) {
       tipJoint.getWorldPosition(_tipWorldPos);
       marker.visible = true;
       marker.position.copy(_tipWorldPos);
-      hasHandTip = true;
 
-      if (calibrator.active) {
-        calibrator.setLiveTip(_tipWorldPos);
-      } else {
-        xrPanel.checkHandPoke(_tipWorldPos, nowMs);
+      // Direct finger poke works in both Play Mode and Align Mode
+      xrPanel.checkHandPoke(_tipWorldPos, nowMs);
+
+      if (thumbJoint && thumbJoint.visible) {
+        thumbJoint.getWorldPosition(_thumbWorldPos);
+        const pinchDist = _tipWorldPos.distanceTo(_thumbWorldPos);
+        _pinchMidPos.addVectors(_tipWorldPos, _thumbWorldPos).multiplyScalar(0.5);
+
+        // Hysteresis prevents pinch flicker while dragging orbs
+        if (!hState.pinching && pinchDist < 0.032) {
+          hState.pinching = true;
+          if (calibrator.active) {
+            const near = calibrator.findNearestHandle(_pinchMidPos, 0.095);
+            if (near) {
+              calibrator.beginGrab(near.handleId, _pinchMidPos, `hand-${i}`, null);
+              hState.grabbing = true;
+            }
+          }
+        } else if (hState.pinching && pinchDist > 0.048) {
+          hState.pinching = false;
+          if (hState.grabbing) {
+            calibrator.endGrab(`hand-${i}`);
+            hState.grabbing = false;
+          }
+        }
+
+        if (hState.grabbing && calibrator.active) {
+          calibrator.updateGrab(`hand-${i}`, _pinchMidPos);
+        } else if (calibrator.active) {
+          const nearHover = calibrator.findNearestHandle(_tipWorldPos, 0.085);
+          if (nearHover) hoveredHandle = nearHover.handleId;
+        }
       }
+
+      marker.material.color.setHex(hState.pinching ? 0xffcf70 : 0x72f2ff);
     } else {
       marker.visible = false;
+      hState.pinching = false;
+      if (hState.grabbing) {
+        calibrator.endGrab(`hand-${i}`);
+        hState.grabbing = false;
+      }
     }
   }
 
   for (let i = 0; i < controllers.length; i++) {
     const { ctrl, rayLine } = controllers[i];
-    rayLine.visible = !calibrator.active;
+    const cState = controllerStates[i];
+    rayLine.visible = true;
 
     ctrl.getWorldPosition(_rayOrigin);
     ctrl.getWorldQuaternion(_rayQuat);
     _rayDir.set(0, 0, -1).applyQuaternion(_rayQuat).normalize();
 
-    if (calibrator.active && !hasHandTip) {
-      // Only update live calibration cursor from a controller that has an active pose
-      if (_rayOrigin.lengthSq() > 0.0001) {
-        calibrator.setLiveTip(_rayOrigin);
+    if (cState.grabbing && calibrator.active) {
+      if (cState.mode === 'direct') {
+        calibrator.updateGrab(`ctrl-${i}`, _rayOrigin);
+      } else if (cState.mode === 'ray') {
+        _rayTargetPos.copy(_rayOrigin).addScaledVector(_rayDir, cState.rayDistance);
+        calibrator.updateGrab(`ctrl-${i}`, _rayTargetPos);
       }
-    } else if (!calibrator.active) {
-      const hit = xrPanel.raycastFromController(_rayOrigin, _rayDir);
-      if (hit && hit.buttonId) {
-        hoveredBtn = hit.buttonId;
+    } else {
+      const panelHit = xrPanel.raycastFromController(_rayOrigin, _rayDir);
+      if (panelHit && panelHit.buttonId) {
+        hoveredBtn = panelHit.buttonId;
+      } else if (calibrator.active) {
+        const near = calibrator.findNearestHandle(_rayOrigin, 0.11);
+        if (near) {
+          hoveredHandle = near.handleId;
+        } else {
+          const orbHit = calibrator.raycastHandle(_rayOrigin, _rayDir);
+          if (orbHit) hoveredHandle = orbHit.handleId;
+        }
       }
     }
   }
 
   xrPanel.hoveredId = hoveredBtn;
+  calibrator.setHoveredHandle(hoveredHandle);
 }
 
 renderer.setAnimationLoop(() => {
@@ -528,6 +628,7 @@ renderer.setAnimationLoop(() => {
       duration: playback.song?.duration || 0,
       speed: playback.speed,
       tiltDeg: noteHighway.tiltDeg,
+      pianoWidth: calibrator.width,
       audioEnabled: playback.audioEnabled,
       calibrating: calibrator.active,
       statusText: calibrator.statusText,
