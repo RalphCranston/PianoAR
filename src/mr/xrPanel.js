@@ -426,7 +426,7 @@ export class XRPanel {
     ctx.fillStyle = '#cce5f2';
     ctx.font = '500 20px -apple-system, BlinkMacSystemFont, sans-serif';
     ctx.fillText(
-      'Twist Y/Z knobs • Pull end levers ↑↓ • Push/Pull center handle (10:1 fine gear)',
+      'Top knob: turn • Center handle: fwd/back/up/down • End levers: left/right height',
       24,
       74
     );

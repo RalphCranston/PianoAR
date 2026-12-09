@@ -13,10 +13,10 @@ const UP = new THREE.Vector3(0, 1, 0);
 const C4_KEY = getKeyInfo(60);
 
 // High gear ratios: large deliberate hand movement -> tiny, precise virtual key adjustment
-const GEAR_PUSH_PULL_Z = 0.10;          // 10 cm push/pull -> 1.0 cm forward/back
-const GEAR_PUSH_PULL_X = 0.08;          // 10 cm sideways slide -> 0.8 cm left/right
+const GEAR_HANDLE_Z = 0.10;             // 10 cm push/pull -> 1.0 cm forward/back
+const GEAR_HANDLE_Y = 0.10;             // 10 cm lift/press -> 1.0 cm up/down
 const GEAR_LEVER_END_Y = 0.10;          // 10 cm lever pull -> 1.0 cm end lift
-const GEAR_KNOB_METERS_PER_RAD = 0.010 / Math.PI; // 180° twist -> 1.0 cm (18° -> 1 mm)
+const GEAR_LAZY_SUSAN_YAW = 8 / 180;    // 180° knob twist -> 8° yaw turn (~22.5:1)
 const LEVER_NORM_X = 0.44;              // Left/right end lever placement (±44% of width)
 
 export function loadSavedCalibration() {
@@ -173,19 +173,19 @@ export class Calibrator {
     this.alignGroup.add(this.labelA0, this.labelC8);
   }
 
-  _createTwistKnob(id, labelText, baseColor, borderHex) {
+  _createLazySusanKnob() {
     const holder = new THREE.Group();
+    const baseColor = 0x2de2e6;
 
-    // Base collar
+    // Flat turntable base collar lying horizontally (rotates around Y like a lazy susan)
     const collar = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.030, 0.033, 0.008, 24),
+      new THREE.CylinderGeometry(0.036, 0.040, 0.008, 28),
       new THREE.MeshBasicMaterial({ color: 0x101c2d, transparent: true, opacity: 0.9 })
     );
-    collar.rotation.x = Math.PI * 0.5;
-    collar.position.z = -0.008;
+    collar.position.y = -0.010;
     holder.add(collar);
 
-    // Rotating fluted dial (faces toward player +Z)
+    // Rotating horizontal dial (rotates around local Y)
     const dialGroup = new THREE.Group();
     const dialMat = new THREE.MeshBasicMaterial({
       color: baseColor,
@@ -193,22 +193,21 @@ export class Calibrator {
       opacity: 0.90,
     });
     const dial = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.025, 0.027, 0.022, 16),
+      new THREE.CylinderGeometry(0.030, 0.032, 0.018, 20),
       dialMat
     );
-    dial.rotation.x = Math.PI * 0.5;
     dialGroup.add(dial);
 
-    // Bright white pointer notch so twisting is visually unmistakable
+    // Bright white pointer bar on top so rotation is unmistakable
     const notch = new THREE.Mesh(
-      new THREE.BoxGeometry(0.006, 0.020, 0.006),
+      new THREE.BoxGeometry(0.006, 0.006, 0.024),
       new THREE.MeshBasicMaterial({ color: 0xffffff })
     );
-    notch.position.set(0, 0.011, 0.012);
+    notch.position.set(0, 0.011, 0.010);
     dialGroup.add(notch);
 
     const rim = new THREE.Mesh(
-      new THREE.RingGeometry(0.027, 0.032, 28),
+      new THREE.RingGeometry(0.033, 0.038, 28),
       new THREE.MeshBasicMaterial({
         color: baseColor,
         transparent: true,
@@ -216,25 +215,25 @@ export class Calibrator {
         side: THREE.DoubleSide,
       })
     );
-    rim.position.z = 0.002;
+    rim.rotation.x = -Math.PI * 0.5;
+    rim.position.y = 0.002;
     dialGroup.add(rim);
 
-    // Invisible larger hit sphere for comfortable raycast / grab
     const hitSphere = new THREE.Mesh(
-      new THREE.SphereGeometry(0.038, 12, 12),
+      new THREE.SphereGeometry(0.044, 12, 12),
       new THREE.MeshBasicMaterial({ visible: false })
     );
     dialGroup.add(hitSphere);
     holder.add(dialGroup);
 
-    const label = makeTextSprite(labelText, 'rgba(10, 18, 30, 0.92)', borderHex);
-    label.position.set(0, 0.052, 0);
+    const label = makeTextSprite('TWIST: TURN', 'rgba(10, 18, 30, 0.92)', '#2de2e6');
+    label.position.set(0, 0.048, 0);
     holder.add(label);
 
     this.alignGroup.add(holder);
     return {
-      id,
-      kind: 'knob',
+      id: 'knobYaw',
+      kind: 'knobYaw',
       baseColor,
       holder,
       visualPart: dialGroup,
@@ -245,7 +244,7 @@ export class Calibrator {
     };
   }
 
-  _createPushPullHandle() {
+  _createMoveHandle() {
     const holder = new THREE.Group();
     const baseColor = 0x38e8ff;
 
@@ -257,7 +256,7 @@ export class Calibrator {
     rail.position.set(0, -0.014, 0);
     holder.add(rail);
 
-    // Sliding T-bar handle
+    // Sliding T-bar handle (forward/back + up/down)
     const sliderGroup = new THREE.Group();
     const barMat = new THREE.MeshBasicMaterial({
       color: baseColor,
@@ -282,14 +281,14 @@ export class Calibrator {
     sliderGroup.add(hitSphere);
     holder.add(sliderGroup);
 
-    const label = makeTextSprite('PUSH / PULL', 'rgba(10, 18, 30, 0.92)', '#38e8ff');
+    const label = makeTextSprite('MOVE ↑↓ ↕', 'rgba(10, 18, 30, 0.92)', '#38e8ff');
     label.position.set(0, 0.048, 0);
     holder.add(label);
 
     this.alignGroup.add(holder);
     return {
-      id: 'pushPull',
-      kind: 'pushPull',
+      id: 'moveHandle',
+      kind: 'moveHandle',
       baseColor,
       holder,
       visualPart: sliderGroup,
@@ -355,9 +354,8 @@ export class Calibrator {
 
   _buildMechanicalControls() {
     this.handles = [
-      this._createPushPullHandle(),
-      this._createTwistKnob('knobY', 'TWIST: Y ↑↓', 0x2de2e6, '#2de2e6'),
-      this._createTwistKnob('knobZ', 'TWIST: Z ↕', 0x7a8cff, '#7a8cff'),
+      this._createLazySusanKnob(),
+      this._createMoveHandle(),
       this._createEndLever('leverLeft', 'LEFT END ↑↓'),
       this._createEndLever('leverRight', 'RIGHT END ↑↓'),
     ];
@@ -419,16 +417,15 @@ export class Calibrator {
     this.labelA0.position.set(-halfW + 0.02, 0.025, DEFAULT_KEY_DEPTH + 0.025);
     this.labelC8.position.set(halfW - 0.02, 0.025, DEFAULT_KEY_DEPTH + 0.025);
 
-    // Position mechanical controls cleanly along the front edge of the keybed
+    // Position the 4 mechanical controls cleanly on the keys
     const c4X = C4_KEY.normX * w;
-    const frontZ = DEFAULT_KEY_DEPTH + 0.045;
     for (const h of this.handles) {
-      if (h.id === 'pushPull') {
-        h.holder.position.set(c4X, 0.045, frontZ);
-      } else if (h.id === 'knobY') {
-        h.holder.position.set(c4X - 0.165, 0.052, DEFAULT_KEY_DEPTH + 0.032);
-      } else if (h.id === 'knobZ') {
-        h.holder.position.set(c4X + 0.165, 0.052, DEFAULT_KEY_DEPTH + 0.032);
+      if (h.id === 'knobYaw') {
+        // On top of the keys near Middle C (like a lazy-susan dial)
+        h.holder.position.set(c4X, 0.085, DEFAULT_KEY_DEPTH * 0.45);
+      } else if (h.id === 'moveHandle') {
+        // Front center handle for forward/back & up/down
+        h.holder.position.set(c4X, 0.042, DEFAULT_KEY_DEPTH + 0.048);
       } else if (h.id === 'leverLeft') {
         h.holder.position.set(-w * LEVER_NORM_X, 0.045, DEFAULT_KEY_DEPTH + 0.012);
       } else if (h.id === 'leverRight') {
@@ -489,7 +486,7 @@ export class Calibrator {
 
   _resetHandleVisualOffsets() {
     for (const h of this.handles) {
-      if (h.kind === 'pushPull') {
+      if (h.kind === 'moveHandle') {
         h.visualPart.position.set(0, 0, 0);
       } else if (h.kind === 'lever') {
         h.visualPart.rotation.x = 0;
@@ -547,9 +544,10 @@ export class Calibrator {
     }
 
     const euler = new THREE.Euler(0, yaw, THREE.MathUtils.degToRad(this.rollDeg), 'YXZ');
+    // Offset ~3.2 cm down from tracked index-finger tips so virtual keys sit flush on the real key surface
     const c4KeyLocal = new THREE.Vector3(
       C4_KEY.normX * this.width,
-      0.008,
+      0.032,
       DEFAULT_KEY_DEPTH * 0.55
     ).applyEuler(euler);
 
@@ -677,7 +675,8 @@ export class Calibrator {
     this.pianoGroup.updateMatrixWorld(true);
     const grabLocal = this._worldToPianoLocal(grabWorldPos);
     const handleLocal = handle.holder.position.clone();
-    const orbitAngle = Math.atan2(grabLocal.y - handleLocal.y, grabLocal.x - handleLocal.x);
+    // Horizontal XZ orbit angle around the top lazy-susan knob
+    const orbitAngle = Math.atan2(grabLocal.z - handleLocal.z, grabLocal.x - handleLocal.x);
 
     // Opposite-end pivot world position for left/right end levers
     const oppNormX = handleId === 'leverLeft' ? LEVER_NORM_X : -LEVER_NORM_X;
@@ -717,29 +716,27 @@ export class Calibrator {
 
     const g = this.activeGrab;
 
-    if (g.kind === 'pushPull') {
-      // Measure hand displacement projected into piano's local X and Z axes
+    if (g.kind === 'moveHandle') {
+      // Center handle moves strictly forward/backward (local Z) and up/down (Y) at 10:1 gear ratio
       const deltaWorld = new THREE.Vector3().subVectors(grabWorldPos, g.startGrabWorld);
       const yaw = g.startPianoYaw;
       const cos = Math.cos(yaw);
       const sin = Math.sin(yaw);
 
-      const localDx = deltaWorld.x * cos - deltaWorld.z * sin;
       const localDz = deltaWorld.x * sin + deltaWorld.z * cos;
-
-      const moveX = localDx * GEAR_PUSH_PULL_X;
-      const moveZ = localDz * GEAR_PUSH_PULL_Z;
+      const moveZ = localDz * GEAR_HANDLE_Z;
+      const moveY = deltaWorld.y * GEAR_HANDLE_Y;
 
       this.pianoGroup.position.set(
-        g.startPianoPos.x + moveX * cos + moveZ * sin,
-        g.startPianoPos.y,
-        g.startPianoPos.z - moveX * sin + moveZ * cos
+        g.startPianoPos.x + moveZ * sin,
+        g.startPianoPos.y + moveY,
+        g.startPianoPos.z + moveZ * cos
       );
 
       // Subtle tactile travel on the handle rail
       g.handle.visualPart.position.set(
-        THREE.MathUtils.clamp(localDx * 0.25, -0.025, 0.025),
         0,
+        THREE.MathUtils.clamp(deltaWorld.y * 0.28, -0.028, 0.028),
         THREE.MathUtils.clamp(localDz * 0.35, -0.032, 0.032)
       );
       return true;
@@ -767,22 +764,20 @@ export class Calibrator {
       return true;
     }
 
-    if (g.kind === 'knob') {
-      // Combine wrist/controller roll twist OR circular cranking around the dial
+    if (g.kind === 'knobYaw') {
+      // Horizontal lazy-susan twist around Y axis (supports wrist/controller twist OR XZ circular crank)
       let dAngle = 0;
       if (typeof twistAngle === 'number' && typeof g.lastTwistAngle === 'number') {
         dAngle = shortestAngleDiff(g.lastTwistAngle, twistAngle);
       }
       g.lastTwistAngle = twistAngle;
 
-      // Also check circular cranking around knob center if hand is offset from center
       const grabLocal = this._worldToPianoLocal(grabWorldPos);
       const hPos = g.handle.holder.position;
       const rx = grabLocal.x - hPos.x;
-      const ry = grabLocal.y - hPos.y;
-      const r = Math.hypot(rx, ry);
-      if (r > 0.018) {
-        const orbitAngle = Math.atan2(ry, rx);
+      const rz = grabLocal.z - hPos.z;
+      if (Math.hypot(rx, rz) > 0.018) {
+        const orbitAngle = Math.atan2(rz, rx);
         const dOrbit = shortestAngleDiff(g.lastOrbitAngle, orbitAngle);
         g.lastOrbitAngle = orbitAngle;
         if (Math.abs(dOrbit) > Math.abs(dAngle)) {
@@ -790,20 +785,15 @@ export class Calibrator {
         }
       }
 
-      // Clamp per-frame angle delta to keep ultra-smooth precision
       dAngle = THREE.MathUtils.clamp(dAngle, -0.35, 0.35);
       if (Math.abs(dAngle) < 0.001) return true;
 
-      g.handle.dialAngle += dAngle;
-      g.handle.visualPart.rotation.z = g.handle.dialAngle;
+      // Positive yaw turns counter-clockwise when viewed from above (negative atan2(z, x) delta)
+      const yawDeltaRad = -dAngle * GEAR_LAZY_SUSAN_YAW;
+      g.handle.dialAngle += -dAngle;
+      g.handle.visualPart.rotation.y = g.handle.dialAngle;
 
-      // Clockwise twist (negative math angle in XY facing +Z) -> positive adjustment
-      const deltaMeters = -dAngle * GEAR_KNOB_METERS_PER_RAD;
-      if (g.handleId === 'knobY') {
-        this.nudgePosition(0, deltaMeters, 0);
-      } else if (g.handleId === 'knobZ') {
-        this.nudgePosition(0, 0, deltaMeters);
-      }
+      this._applyPivotRotation(this.pianoGroup.rotation.y + yawDeltaRad, this.rollDeg);
       return true;
     }
 
@@ -915,7 +905,7 @@ export class Calibrator {
     this.pianoGroup.rotation.set(0, yaw, THREE.MathUtils.degToRad(this.rollDeg), 'YXZ');
     this.pianoGroup.position.set(
       camPos.x + flatForward.x * 0.56,
-      Math.max(0.45, camPos.y - 0.38),
+      Math.max(0.40, camPos.y - 0.46),
       camPos.z + flatForward.z * 0.56
     );
   }

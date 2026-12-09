@@ -426,14 +426,15 @@ function getHandTwistAngle(hand) {
 
   pianoGroup.getWorldQuaternion(_invPianoQuat).invert();
   _twistVec.applyQuaternion(_invPianoQuat);
-  return Math.atan2(_twistVec.y, _twistVec.x);
+  // Horizontal XZ angle around vertical Y axis (lazy-susan twist)
+  return Math.atan2(_twistVec.z, _twistVec.x);
 }
 
 function getControllerTwistAngle(ctrlQuat) {
-  _twistVec.set(0, 1, 0).applyQuaternion(ctrlQuat);
+  _twistVec.set(1, 0, 0).applyQuaternion(ctrlQuat);
   pianoGroup.getWorldQuaternion(_invPianoQuat).invert();
   _twistVec.applyQuaternion(_invPianoQuat);
-  return Math.atan2(_twistVec.y, _twistVec.x);
+  return Math.atan2(_twistVec.z, _twistVec.x);
 }
 
 for (let i = 0; i < 2; i++) {
@@ -595,7 +596,7 @@ btnEnterAR.addEventListener('click', async () => {
     xrPanel.setVisible(true);
 
     // Default placement before first XR frame snaps directly to seated gaze
-    pianoGroup.position.set(0, 0.74, -0.58);
+    pianoGroup.position.set(0, 0.68, -0.58);
     pianoGroup.rotation.set(0, 0, THREE.MathUtils.degToRad(calibrator.rollDeg), 'YXZ');
     needsInitialPlacement = true;
     xrPanelMode = 'play';
