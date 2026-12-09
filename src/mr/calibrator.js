@@ -19,7 +19,7 @@ export function loadSavedCalibration() {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (typeof parsed.width === 'number') {
+    if (typeof parsed.width === 'number' || typeof parsed.rollDeg === 'number' || typeof parsed.tiltDeg === 'number') {
       return parsed;
     }
   } catch {
@@ -34,6 +34,12 @@ export function saveCalibration(data) {
   } catch {
     // ignore storage errors
   }
+}
+
+function shortestAngleDiff(fromRad, toRad) {
+  let d = ((toRad - fromRad + Math.PI) % (Math.PI * 2)) - Math.PI;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return d;
 }
 
 function makeTextSprite(text, bgColor = 'rgba(10, 20, 34, 0.88)', borderColor = '#38e8ff') {
@@ -71,14 +77,29 @@ export class Calibrator {
   constructor(scene, pianoGroup, onWidthChanged) {
     this.scene = scene;
     this.pianoGroup = pianoGroup;
+    this.pianoGroup.rotation.order = 'YXZ';
     this.onWidthChanged = onWidthChanged;
 
-    this.active = false;
-    this.width = DEFAULT_PIANO_WIDTH;
+    this.mode = 'idle'; // 'idle' | 'placeHands' | 'align'
+    const saved = loadSavedCalibration();
+    this.width = typeof saved?.width === 'number'
+      ? THREE.MathUtils.clamp(saved.width, 0.90, 1.45)
+      : DEFAULT_PIANO_WIDTH;
+    this.rollDeg = typeof saved?.rollDeg === 'number'
+      ? THREE.MathUtils.clamp(saved.rollDeg, -10, 10)
+      : 0;
+
     this.statusText = '';
 
+    // Seated hand-placement state
+    this.steadyTimer = 0;
+    this.steadyProgress = 0;
+    this.handsDetectedCount = 0;
+    this._steadyAnchorA = null;
+    this._steadyAnchorB = null;
+
     this.hoveredHandleId = null;
-    this.activeGrab = null; // { handleId, grabberId, rayDistance, grabOffset, pivotWorld, grabStartHandleWorld, pianoStartPos }
+    this.activeGrab = null;
 
     this.alignGroup = new THREE.Group();
     this.alignGroup.name = 'AlignmentOverlay';
@@ -94,6 +115,19 @@ export class Calibrator {
     this._buildGhostBlackKeys();
     this._buildGrabHandles();
     this.setWidth(this.width);
+    this.pianoGroup.rotation.z = THREE.MathUtils.degToRad(this.rollDeg);
+  }
+
+  get active() {
+    return this.mode !== 'idle';
+  }
+
+  get isAlignMode() {
+    return this.mode === 'align';
+  }
+
+  get isPlacingHands() {
+    return this.mode === 'placeHands';
   }
 
   _buildGhostBlackKeys() {
@@ -110,7 +144,6 @@ export class Calibrator {
     this.ghostBlackMesh.frustumCulled = false;
     this.alignGroup.add(this.ghostBlackMesh);
 
-    // Highlight Middle C (C4) keybed footprint
     const c4Geo = new THREE.PlaneGeometry(1, DEFAULT_KEY_DEPTH);
     const c4Mat = new THREE.MeshBasicMaterial({
       color: 0x5ee6ff,
@@ -123,7 +156,6 @@ export class Calibrator {
     this.c4MarkerMesh.rotation.x = -Math.PI * 0.5;
     this.alignGroup.add(this.c4MarkerMesh);
 
-    // Landmark labels along the keys
     this.labelA0 = makeTextSprite('A0', 'rgba(8, 16, 28, 0.82)', '#5ee6ff');
     this.labelC8 = makeTextSprite('C8', 'rgba(8, 16, 28, 0.82)', '#5ee6ff');
     this.labelA0.scale.set(0.07, 0.022, 1);
@@ -192,18 +224,13 @@ export class Calibrator {
     const halfW = w * 0.5;
     const y = 0.004;
 
-    // Outer perimeter of 88-key keybed + white key dividers
     const pts = [];
-    // Outer rectangle (z = 0 to DEFAULT_KEY_DEPTH)
     pts.push(-halfW, y, 0, halfW, y, 0);
     pts.push(halfW, y, 0, halfW, y, DEFAULT_KEY_DEPTH);
     pts.push(halfW, y, DEFAULT_KEY_DEPTH, -halfW, y, DEFAULT_KEY_DEPTH);
     pts.push(-halfW, y, DEFAULT_KEY_DEPTH, -halfW, y, 0);
-
-    // Front line of black keys
     pts.push(-halfW, y, BLACK_KEY_DEPTH, halfW, y, BLACK_KEY_DEPTH);
 
-    // White key boundary ticks along front edge & full lines at every C
     for (const key of ALL_KEYS) {
       if (key.isBlack) continue;
       const leftX = (key.normX - key.normWidth * 0.5) * w;
@@ -223,7 +250,6 @@ export class Calibrator {
     });
     this.ghostStaticGroup.add(new THREE.LineSegments(lineGeo, lineMat));
 
-    // Update ghost black keys
     const dummy = new THREE.Object3D();
     let idx = 0;
     for (const key of ALL_KEYS) {
@@ -237,17 +263,20 @@ export class Calibrator {
     }
     this.ghostBlackMesh.instanceMatrix.needsUpdate = true;
 
-    // Update C4 marker & endpoint labels
     this.c4MarkerMesh.position.set(C4_KEY.normX * w, 0.005, DEFAULT_KEY_DEPTH * 0.5);
     this.c4MarkerMesh.scale.set(C4_KEY.normWidth * w * 0.92, 1, 1);
 
     this.labelA0.position.set(-halfW + 0.02, 0.025, DEFAULT_KEY_DEPTH + 0.025);
     this.labelC8.position.set(halfW - 0.02, 0.025, DEFAULT_KEY_DEPTH + 0.025);
 
-    // Update handle local positions
     for (const h of this.handles) {
       h.holder.position.set(h.key.normX * w, 0.048, 0.085);
     }
+  }
+
+  _persist() {
+    const existing = loadSavedCalibration() || {};
+    saveCalibration({ ...existing, width: this.width, rollDeg: this.rollDeg });
   }
 
   setWidth(width) {
@@ -255,26 +284,157 @@ export class Calibrator {
     this._rebuildGhostOutline();
   }
 
+  startHandPlacement() {
+    this.mode = 'placeHands';
+    this.activeGrab = null;
+    this.hoveredHandleId = null;
+    this.alignGroup.visible = false;
+    this.steadyTimer = 0;
+    this.steadyProgress = 0;
+    this.handsDetectedCount = 0;
+    this._steadyAnchorA = null;
+    this._steadyAnchorB = null;
+    this.statusText = 'Rest both hands near Middle C';
+  }
+
   start() {
-    this.active = true;
+    this.mode = 'align';
     this.activeGrab = null;
     this.hoveredHandleId = null;
     this.alignGroup.visible = true;
     this.statusText = 'Align Mode: Drag orbs or nudge below';
   }
 
+  startAlign() {
+    this.start();
+  }
+
   finish() {
-    this.active = false;
+    this.mode = 'idle';
     this.activeGrab = null;
     this.hoveredHandleId = null;
     this.alignGroup.visible = false;
     this.statusText = '';
-    const existing = loadSavedCalibration() || {};
-    saveCalibration({ ...existing, width: this.width });
+    this._updateHandleVisuals();
+    this._persist();
   }
 
   cancel() {
     this.finish();
+  }
+
+  placeOverHands(pointA, pointB, camera) {
+    const camPos = new THREE.Vector3();
+    const camDir = new THREE.Vector3();
+    if (camera) {
+      camera.getWorldPosition(camPos);
+      camera.getWorldDirection(camDir);
+    } else {
+      camDir.set(0, 0, -1);
+    }
+
+    const flatForward = new THREE.Vector3(camDir.x, 0, camDir.z);
+    if (flatForward.lengthSq() < 1e-4) flatForward.set(0, 0, -1);
+    else flatForward.normalize();
+
+    const camRight = new THREE.Vector3().crossVectors(flatForward, UP).normalize();
+    const camYaw = Math.atan2(-flatForward.x, -flatForward.z);
+
+    let handsMid;
+    let yaw = camYaw;
+
+    if (pointA && pointB) {
+      let leftPos = pointA;
+      let rightPos = pointB;
+      const diff = new THREE.Vector3().subVectors(pointB, pointA);
+      if (diff.dot(camRight) < 0) {
+        leftPos = pointB;
+        rightPos = pointA;
+      }
+
+      handsMid = new THREE.Vector3().addVectors(leftPos, rightPos).multiplyScalar(0.5);
+
+      const handVec = new THREE.Vector3(rightPos.x - leftPos.x, 0, rightPos.z - leftPos.z);
+      if (handVec.length() >= 0.14) {
+        const handYaw = Math.atan2(-handVec.z, handVec.x);
+        const dYaw = THREE.MathUtils.clamp(
+          shortestAngleDiff(camYaw, handYaw),
+          THREE.MathUtils.degToRad(-35),
+          THREE.MathUtils.degToRad(35)
+        );
+        yaw = camYaw + dYaw;
+      }
+    } else if (pointA || pointB) {
+      handsMid = (pointA || pointB).clone();
+    } else {
+      this.bringInFrontOfCamera(camera);
+      this.start();
+      return;
+    }
+
+    const euler = new THREE.Euler(0, yaw, THREE.MathUtils.degToRad(this.rollDeg), 'YXZ');
+    const c4KeyLocal = new THREE.Vector3(
+      C4_KEY.normX * this.width,
+      0.008,
+      DEFAULT_KEY_DEPTH * 0.55
+    ).applyEuler(euler);
+
+    this.pianoGroup.rotation.set(0, yaw, THREE.MathUtils.degToRad(this.rollDeg), 'YXZ');
+    this.pianoGroup.position.copy(handsMid).sub(c4KeyLocal);
+
+    this.start();
+  }
+
+  updateHandPlacement(handPos0, handPos1, camera, dt) {
+    if (this.mode !== 'placeHands') return false;
+
+    const camPos = new THREE.Vector3();
+    if (camera) {
+      camera.getWorldPosition(camPos);
+    } else {
+      camPos.set(0, 1.2, 0);
+    }
+
+    const valid0 = Boolean(handPos0 && handPos0.y < camPos.y - 0.12);
+    const valid1 = Boolean(handPos1 && handPos1.y < camPos.y - 0.12);
+
+    this.handsDetectedCount = (valid0 ? 1 : 0) + (valid1 ? 1 : 0);
+
+    if (!valid0 || !valid1) {
+      this.steadyTimer = 0;
+      this.steadyProgress = 0;
+      this._steadyAnchorA = null;
+      this._steadyAnchorB = null;
+      return false;
+    }
+
+    if (!this._steadyAnchorA || !this._steadyAnchorB) {
+      this._steadyAnchorA = handPos0.clone();
+      this._steadyAnchorB = handPos1.clone();
+      this.steadyTimer = 0;
+      this.steadyProgress = 0;
+      return false;
+    }
+
+    const moveA = handPos0.distanceTo(this._steadyAnchorA);
+    const moveB = handPos1.distanceTo(this._steadyAnchorB);
+
+    if (moveA > 0.032 || moveB > 0.032) {
+      this._steadyAnchorA.copy(handPos0);
+      this._steadyAnchorB.copy(handPos1);
+      this.steadyTimer = 0;
+      this.steadyProgress = 0;
+      return false;
+    }
+
+    this.steadyTimer += dt;
+    this.steadyProgress = THREE.MathUtils.clamp(this.steadyTimer / 1.5, 0, 1);
+
+    if (this.steadyTimer >= 1.5) {
+      this.placeOverHands(handPos0, handPos1, camera);
+      return true;
+    }
+    return false;
   }
 
   _updateHandleVisuals() {
@@ -283,11 +443,11 @@ export class Calibrator {
       const hovered = this.hoveredHandleId === h.id;
       if (grabbed) {
         h.sphere.material.color.setHex(0xffffff);
-        h.sphere.scale.setScalar(1.28);
+        h.sphere.scale.setScalar(1.26);
         h.ring.material.opacity = 0.95;
       } else if (hovered) {
         h.sphere.material.color.setHex(0xc8f7ff);
-        h.sphere.scale.setScalar(1.16);
+        h.sphere.scale.setScalar(1.15);
         h.ring.material.opacity = 0.85;
       } else {
         h.sphere.material.color.setHex(h.baseColor);
@@ -297,8 +457,8 @@ export class Calibrator {
     }
   }
 
-  findNearestHandle(worldPos, maxRadius = 0.095) {
-    if (!this.active || !worldPos) return null;
+  findNearestHandle(worldPos, maxRadius = 0.085) {
+    if (this.mode !== 'align' || !worldPos) return null;
     this.pianoGroup.updateMatrixWorld(true);
     const tmp = new THREE.Vector3();
     let best = null;
@@ -316,7 +476,7 @@ export class Calibrator {
   }
 
   raycastHandle(rayOrigin, rayDir) {
-    if (!this.active) return null;
+    if (this.mode !== 'align') return null;
     this.pianoGroup.updateMatrixWorld(true);
     this._raycaster.set(rayOrigin, rayDir);
     const spheres = this.handles.map((h) => h.sphere);
@@ -333,7 +493,7 @@ export class Calibrator {
   }
 
   beginGrab(handleId, grabWorldPos, grabberId, rayDistance = null) {
-    if (!this.active) return false;
+    if (this.mode !== 'align') return false;
     const handle = this.handles.find((h) => h.id === handleId);
     if (!handle) return false;
 
@@ -341,7 +501,6 @@ export class Calibrator {
     const handleWorld = handle.sphere.getWorldPosition(new THREE.Vector3());
     const grabOffset = handleWorld.clone().sub(grabWorldPos);
 
-    // Pivot world point around C4 key surface
     const c4Local = new THREE.Vector3(C4_KEY.normX * this.width, 0, 0.085);
     const pivotWorld = c4Local.clone().applyMatrix4(this.pianoGroup.matrixWorld);
 
@@ -353,24 +512,32 @@ export class Calibrator {
       pivotWorld,
       grabStartHandleWorld: handleWorld,
       pianoStartPos: this.pianoGroup.position.clone(),
+      lastGrabWorldPos: grabWorldPos.clone(),
     };
     this._updateHandleVisuals();
     return true;
   }
 
   updateGrab(grabberId, grabWorldPos) {
-    if (!this.active || !this.activeGrab) return false;
+    if (this.mode !== 'align' || !this.activeGrab) return false;
     if (this.activeGrab.grabberId !== grabberId) return false;
+
+    // Guard against single-frame Quest tracking jumps that would fling the piano
+    if (grabWorldPos.distanceTo(this.activeGrab.lastGrabWorldPos) > 0.18) {
+      this.endGrab(grabberId);
+      return false;
+    }
+    this.activeGrab.lastGrabWorldPos.copy(grabWorldPos);
 
     const targetWorld = grabWorldPos.clone().add(this.activeGrab.grabOffset);
 
     if (this.activeGrab.handleId === 'move') {
       const delta = targetWorld.sub(this.activeGrab.grabStartHandleWorld);
-      this.pianoGroup.position.copy(this.activeGrab.pianoStartPos).add(delta);
+      const desiredPos = this.activeGrab.pianoStartPos.clone().add(delta);
+      this.pianoGroup.position.lerp(desiredPos, 0.45);
       return true;
     }
 
-    // Rotate around C4 pivot horizontally while keeping keyboard level & rigid width
     const pivot = this.activeGrab.pivotWorld;
     const v = new THREE.Vector3(targetWorld.x - pivot.x, 0, targetWorld.z - pivot.z);
     if (v.lengthSq() < 0.008) return true;
@@ -380,11 +547,15 @@ export class Calibrator {
       xDir.negate();
     }
 
-    const newYaw = Math.atan2(-xDir.z, xDir.x);
-    const c4LocalRotated = new THREE.Vector3(C4_KEY.normX * this.width, 0, 0.085)
-      .applyAxisAngle(UP, newYaw);
+    const targetYaw = Math.atan2(-xDir.z, xDir.x);
+    const curYaw = this.pianoGroup.rotation.y;
+    const newYaw = curYaw + shortestAngleDiff(curYaw, targetYaw) * 0.45;
+    const rollRad = THREE.MathUtils.degToRad(this.rollDeg);
 
-    this.pianoGroup.rotation.set(0, newYaw, 0);
+    const euler = new THREE.Euler(0, newYaw, rollRad, 'YXZ');
+    const c4LocalRotated = new THREE.Vector3(C4_KEY.normX * this.width, 0, 0.085).applyEuler(euler);
+
+    this.pianoGroup.rotation.set(0, newYaw, rollRad, 'YXZ');
     this.pianoGroup.position.copy(pivot).sub(c4LocalRotated);
     return true;
   }
@@ -407,22 +578,37 @@ export class Calibrator {
     const yaw = this.pianoGroup.rotation.y;
     const cos = Math.cos(yaw);
     const sin = Math.sin(yaw);
-    // localXWorld = (cos, 0, -sin), localZWorld = (sin, 0, cos)
     this.pianoGroup.position.x += dxLocal * cos + dzLocal * sin;
     this.pianoGroup.position.y += dy;
     this.pianoGroup.position.z += -dxLocal * sin + dzLocal * cos;
   }
 
-  nudgeYaw(deltaDeg) {
+  _applyPivotRotation(newYaw, newRollDeg) {
     this.pianoGroup.updateMatrixWorld(true);
     const c4Local = new THREE.Vector3(C4_KEY.normX * this.width, 0, 0.085);
     const pivotWorld = c4Local.clone().applyMatrix4(this.pianoGroup.matrixWorld);
 
-    const newYaw = this.pianoGroup.rotation.y + THREE.MathUtils.degToRad(deltaDeg);
-    const c4Rotated = c4Local.clone().applyAxisAngle(UP, newYaw);
+    const rollRad = THREE.MathUtils.degToRad(newRollDeg);
+    const euler = new THREE.Euler(0, newYaw, rollRad, 'YXZ');
+    const c4Rotated = c4Local.clone().applyEuler(euler);
 
-    this.pianoGroup.rotation.set(0, newYaw, 0);
+    this.pianoGroup.rotation.set(0, newYaw, rollRad, 'YXZ');
     this.pianoGroup.position.copy(pivotWorld).sub(c4Rotated);
+  }
+
+  nudgeYaw(deltaDeg) {
+    const newYaw = this.pianoGroup.rotation.y + THREE.MathUtils.degToRad(deltaDeg);
+    this._applyPivotRotation(newYaw, this.rollDeg);
+  }
+
+  setRoll(deg) {
+    this.rollDeg = THREE.MathUtils.clamp(deg, -10, 10);
+    this._applyPivotRotation(this.pianoGroup.rotation.y, this.rollDeg);
+    this._persist();
+  }
+
+  nudgeRoll(deltaDeg) {
+    this.setRoll(this.rollDeg + deltaDeg);
   }
 
   nudgeWidth(deltaMeters) {
@@ -432,18 +618,28 @@ export class Calibrator {
 
     this.setWidth(this.width + deltaMeters);
 
-    const yaw = this.pianoGroup.rotation.y;
-    const c4RotatedAfter = new THREE.Vector3(C4_KEY.normX * this.width, 0, 0.085)
-      .applyAxisAngle(UP, yaw);
+    const euler = new THREE.Euler(
+      0,
+      this.pianoGroup.rotation.y,
+      THREE.MathUtils.degToRad(this.rollDeg),
+      'YXZ'
+    );
+    const c4RotatedAfter = new THREE.Vector3(C4_KEY.normX * this.width, 0, 0.085).applyEuler(euler);
     this.pianoGroup.position.copy(c4World).sub(c4RotatedAfter);
 
-    const existing = loadSavedCalibration() || {};
-    saveCalibration({ ...existing, width: this.width });
+    this._persist();
     this.onWidthChanged?.(this.width);
   }
 
   resetWidth() {
     this.nudgeWidth(DEFAULT_PIANO_WIDTH - this.width);
+  }
+
+  resetWidthAndLevel() {
+    this.rollDeg = 0;
+    this.nudgeWidth(DEFAULT_PIANO_WIDTH - this.width);
+    this._applyPivotRotation(this.pianoGroup.rotation.y, 0);
+    this._persist();
   }
 
   bringInFrontOfCamera(camera) {
@@ -461,7 +657,7 @@ export class Calibrator {
     }
 
     const yaw = Math.atan2(-flatForward.x, -flatForward.z);
-    this.pianoGroup.rotation.set(0, yaw, 0);
+    this.pianoGroup.rotation.set(0, yaw, THREE.MathUtils.degToRad(this.rollDeg), 'YXZ');
     this.pianoGroup.position.set(
       camPos.x + flatForward.x * 0.56,
       Math.max(0.45, camPos.y - 0.38),

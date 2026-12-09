@@ -124,6 +124,38 @@
     button.primary:hover:not(:disabled) {
       background: linear-gradient(135deg, #17add6, #2478ee);
     }
+    .song-list {
+      max-height: 128px;
+      overflow-y: auto;
+      border: 1px solid rgba(130, 192, 230, 0.32);
+      border-radius: 8px;
+      background: #101b29;
+      padding: 4px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .song-item {
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      padding: 6px 9px;
+      font-size: 13px;
+      font-weight: 500;
+      color: #cce5f2;
+    }
+    .song-item:hover {
+      background: rgba(56, 232, 255, 0.12);
+      border-color: rgba(56, 232, 255, 0.35);
+    }
+    .song-item.active {
+      background: rgba(56, 232, 255, 0.2);
+      border-color: rgba(56, 232, 255, 0.68);
+      color: #ffffff;
+      font-weight: 600;
+    }
     .slider-wrap {
       display: flex;
       align-items: center;
@@ -182,12 +214,12 @@
         <span id="xrStatusBadge" class="badge">Checking WebXR...</span>
       </div>
 
-      <label class="field-label" for="songSelect">MIDI Song</label>
-      <div class="row" style="margin-top: 0;">
-        <select id="songSelect"></select>
-        <button id="btnAddMidi" type="button" title="Load .mid files from device">Add MIDI</button>
+      <div class="row row-between" style="margin-top: 8px; margin-bottom: 4px;">
+        <label class="field-label" style="margin: 0;">Song List (A–Z)</label>
+        <button id="btnAddMidi" type="button" title="Load .mid files from device">+ Add MIDI</button>
         <input id="midiFileInput" type="file" accept=".mid,.midi" multiple hidden />
       </div>
+      <div id="songList" class="song-list" role="listbox" aria-label="Song List"></div>
 
       <div class="row">
         <button id="btnPlayPause" type="button">Play</button>

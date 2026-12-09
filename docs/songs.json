@@ -1,17 +1,37 @@
 [
   {
-    "id": "builtin:01-c-major-warmup.mid",
+    "id": "builtin:bach-prelude-c-minor.mid",
+    "title": "Bach Prelude C Minor",
+    "file": "./songs/bach-prelude-c-minor.mid"
+  },
+  {
+    "id": "builtin:c-major-warmup.mid",
     "title": "C Major Warmup",
-    "file": "./songs/01-c-major-warmup.mid"
+    "file": "./songs/c-major-warmup.mid"
   },
   {
-    "id": "builtin:02-twinkle-twinkle.mid",
-    "title": "Twinkle Twinkle",
-    "file": "./songs/02-twinkle-twinkle.mid"
-  },
-  {
-    "id": "builtin:03-fur-elise-opening.mid",
+    "id": "builtin:fur-elise-opening.mid",
     "title": "Fur Elise Opening",
-    "file": "./songs/03-fur-elise-opening.mid"
+    "file": "./songs/fur-elise-opening.mid"
+  },
+  {
+    "id": "builtin:moonlight-sonata.mid",
+    "title": "Moonlight Sonata",
+    "file": "./songs/moonlight-sonata.mid"
+  },
+  {
+    "id": "builtin:nutcracker-dance-of-the-sugar-plum-faries.mid",
+    "title": "Nutcracker Dance Of The Sugar Plum Faries",
+    "file": "./songs/nutcracker-dance-of-the-sugar-plum-faries.mid"
+  },
+  {
+    "id": "builtin:nutcracker-overture.mid",
+    "title": "Nutcracker Overture",
+    "file": "./songs/nutcracker-overture.mid"
+  },
+  {
+    "id": "builtin:twinkle-twinkle.mid",
+    "title": "Twinkle Twinkle",
+    "file": "./songs/twinkle-twinkle.mid"
   }
 ]

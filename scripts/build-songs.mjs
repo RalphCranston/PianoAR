@@ -29,11 +29,13 @@ const files = fs
   .map((entry) => entry.name)
   .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
 
-const songs = files.map((filename) => ({
-  id: `builtin:${filename}`,
-  title: filenameToTitle(filename),
-  file: `./songs/${encodeURIComponent(filename)}`,
-}));
+const songs = files
+  .map((filename) => ({
+    id: `builtin:${filename}`,
+    title: filenameToTitle(filename),
+    file: `./songs/${encodeURIComponent(filename)}`,
+  }))
+  .sort((a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base' }));
 
 fs.writeFileSync(outPath, `${JSON.stringify(songs, null, 2)}\n`, 'utf8');
 console.log(`Indexed ${songs.length} MIDI file(s) -> public/songs.json`);

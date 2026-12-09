@@ -82,13 +82,16 @@ const playback = new PlaybackEngine();
 let currentSession = null;
 let songList = [];
 let currentSongIndex = 0;
+let xrPanelMode = 'play';
+let xrSongPage = 0;
+let needsInitialPlacement = false;
 
 // ============================================================================
 // UI Elements
 // ============================================================================
 const overlayEl = document.getElementById('overlay');
 const xrStatusBadge = document.getElementById('xrStatusBadge');
-const songSelect = document.getElementById('songSelect');
+const songListEl = document.getElementById('songList');
 const btnAddMidi = document.getElementById('btnAddMidi');
 const midiFileInput = document.getElementById('midiFileInput');
 const btnPlayPause = document.getElementById('btnPlayPause');
@@ -163,7 +166,40 @@ function syncAlignButtonLabel() {
   btnToggleAlign.textContent = calibrator.active ? 'Hide Ghost' : 'Ghost Keys';
 }
 
+function getVisibleHandTips() {
+  const pts = [];
+  for (let i = 0; i < hands.length; i++) {
+    const tip = hands[i].joints?.['index-finger-tip'];
+    if (tip && tip.visible) {
+      const p = new THREE.Vector3();
+      tip.getWorldPosition(p);
+      pts.push(p);
+    }
+  }
+  if (pts.length === 0) {
+    for (let i = 0; i < controllers.length; i++) {
+      const p = new THREE.Vector3();
+      controllers[i].ctrl.getWorldPosition(p);
+      if (p.lengthSq() > 0.0001) pts.push(p);
+    }
+  }
+  return pts;
+}
+
 const xrPanel = new XRPanel({
+  onPlaceHandsNow: () => {
+    const pts = getVisibleHandTips();
+    calibrator.placeOverHands(pts[0] || null, pts[1] || null, renderer.xr.getCamera());
+    syncAlignButtonLabel();
+  },
+  onSkipToAlign: () => {
+    calibrator.start();
+    syncAlignButtonLabel();
+  },
+  onStartPlaceHands: () => {
+    calibrator.startHandPlacement();
+    syncAlignButtonLabel();
+  },
   onTogglePlay: () => {
     playback.togglePlay();
     updateDesktopControls();
@@ -171,6 +207,21 @@ const xrPanel = new XRPanel({
   onRestart: () => {
     playback.restart();
     updateDesktopControls();
+  },
+  onOpenSongs: () => {
+    xrSongPage = Math.floor(currentSongIndex / 6);
+    xrPanelMode = 'songs';
+  },
+  onCloseSongs: () => {
+    xrPanelMode = 'play';
+  },
+  onSongPageDelta: (delta) => {
+    const totalPages = Math.max(1, Math.ceil(songList.length / 6));
+    xrSongPage = Math.max(0, Math.min(totalPages - 1, xrSongPage + delta));
+  },
+  onSelectSong: (idx) => {
+    activateSong(idx);
+    xrPanelMode = 'play';
   },
   onPrevSong: () => selectSongByOffset(-1),
   onNextSong: () => selectSongByOffset(1),
@@ -187,13 +238,14 @@ const xrPanel = new XRPanel({
   },
   onNudgePos: (dx, dy, dz) => calibrator.nudgePosition(dx, dy, dz),
   onNudgeYaw: (deg) => calibrator.nudgeYaw(deg),
+  onNudgeRoll: (deg) => calibrator.nudgeRoll(deg),
   onNudgeWidth: (dw) => {
     calibrator.nudgeWidth(dw);
     desktopPiano.setWidth(calibrator.width);
     noteHighway.setWidth(calibrator.width);
   },
   onResetWidth: () => {
-    calibrator.resetWidth();
+    calibrator.resetWidthAndLevel();
     desktopPiano.setWidth(calibrator.width);
     noteHighway.setWidth(calibrator.width);
   },
@@ -202,6 +254,7 @@ const xrPanel = new XRPanel({
   },
   onFinishAlign: () => {
     calibrator.finish();
+    xrPanelMode = 'play';
     syncAlignButtonLabel();
   },
 });
@@ -210,22 +263,23 @@ pianoGroup.add(xrPanel.group);
 // ============================================================================
 // Song Loading & Selection
 // ============================================================================
-function populateSongSelect() {
-  songSelect.innerHTML = '';
+function renderSongListUI() {
+  songListEl.innerHTML = '';
   songList.forEach((entry, idx) => {
-    const opt = document.createElement('option');
-    opt.value = String(idx);
-    opt.textContent = entry.isLocal ? `${entry.title} (Local)` : entry.title;
-    songSelect.appendChild(opt);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = idx === currentSongIndex ? 'song-item active' : 'song-item';
+    btn.textContent = entry.isLocal ? `${entry.title} (Local)` : entry.title;
+    btn.addEventListener('click', () => activateSong(idx));
+    songListEl.appendChild(btn);
   });
-  songSelect.value = String(currentSongIndex);
 }
 
 async function activateSong(index) {
   if (songList.length === 0) return;
   const safeIdx = ((index % songList.length) + songList.length) % songList.length;
   currentSongIndex = safeIdx;
-  songSelect.value = String(safeIdx);
+  renderSongListUI();
   const entry = songList[safeIdx];
 
   try {
@@ -246,17 +300,13 @@ function selectSongByOffset(offset) {
 
 async function initSongs() {
   songList = await fetchSongList();
-  populateSongSelect();
+  renderSongListUI();
   if (songList.length > 0) {
     await activateSong(0);
   } else {
     songMeta.textContent = 'No songs found';
   }
 }
-
-songSelect.addEventListener('change', () => {
-  activateSong(Number(songSelect.value));
-});
 
 btnAddMidi.addEventListener('click', () => {
   midiFileInput.click();
@@ -265,20 +315,24 @@ btnAddMidi.addEventListener('click', () => {
 midiFileInput.addEventListener('change', async () => {
   const files = Array.from(midiFileInput.files || []);
   if (files.length === 0) return;
-  let lastAddedIdx = currentSongIndex;
+  let lastSavedId = null;
 
   for (const file of files) {
     try {
       const saved = await saveLocalMidiFile(file);
       songList.push(saved);
-      lastAddedIdx = songList.length - 1;
+      lastSavedId = saved.id;
     } catch (err) {
       showError(`Failed to save ${file.name}: ${err.message || err}`);
     }
   }
   midiFileInput.value = '';
-  populateSongSelect();
-  await activateSong(lastAddedIdx);
+  songList.sort((a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base' }));
+  renderSongListUI();
+  if (lastSavedId) {
+    const newIdx = songList.findIndex((s) => s.id === lastSavedId);
+    await activateSong(newIdx >= 0 ? newIdx : 0);
+  }
 });
 
 btnPlayPause.addEventListener('click', () => {
@@ -333,8 +387,8 @@ window.addEventListener('keydown', (e) => {
 const controllers = [];
 const hands = [];
 const handStates = [
-  { grabbing: false, pinching: false },
-  { grabbing: false, pinching: false },
+  { grabbing: false, pinching: false, handedness: null },
+  { grabbing: false, pinching: false, handedness: null },
 ];
 const controllerStates = [
   { grabbing: false, mode: null, rayDistance: 0 },
@@ -354,7 +408,6 @@ const _rayQuat = new THREE.Quaternion();
 const _tipWorldPos = new THREE.Vector3();
 const _thumbWorldPos = new THREE.Vector3();
 const _pinchMidPos = new THREE.Vector3();
-const _ctrlWorldPos = new THREE.Vector3();
 const _rayTargetPos = new THREE.Vector3();
 
 for (let i = 0; i < 2; i++) {
@@ -371,8 +424,6 @@ for (let i = 0; i < 2; i++) {
 
   ctrl.addEventListener('selectstart', (ev) => {
     if (!currentSession) return;
-    // If this select came from hand-tracking transient pinch, let direct hand pinch handle grab
-    // while still allowing ray-clicks on the floating XRPanel!
     const isHandSource = Boolean(ev.data?.hand);
 
     ctrl.getWorldPosition(_rayOrigin);
@@ -383,7 +434,7 @@ for (let i = 0; i < 2; i++) {
       return;
     }
 
-    if (calibrator.active && !isHandSource) {
+    if (calibrator.isAlignMode && !isHandSource) {
       const near = calibrator.findNearestHandle(_rayOrigin, 0.11);
       if (near) {
         calibrator.beginGrab(near.handleId, _rayOrigin, `ctrl-${i}`, null);
@@ -402,7 +453,18 @@ for (let i = 0; i < 2; i++) {
     }
   });
 
-  ctrl.addEventListener('selectend', () => {
+  ctrl.addEventListener('selectend', (ev) => {
+    if (ev.data?.hand) {
+      const targetSide = ev.data.handedness;
+      for (let h = 0; h < handStates.length; h++) {
+        if (handStates[h].grabbing && (!targetSide || handStates[h].handedness === targetSide)) {
+          calibrator.endGrab(`hand-${h}`);
+          handStates[h].grabbing = false;
+          handStates[h].pinching = false;
+        }
+      }
+      return;
+    }
     if (controllerStates[i].grabbing) {
       calibrator.endGrab(`ctrl-${i}`);
       controllerStates[i].grabbing = false;
@@ -414,6 +476,17 @@ for (let i = 0; i < 2; i++) {
 
   // Hand tracking index-finger tip dot (clean over real keys in passthrough)
   const hand = renderer.xr.getHand(i);
+  hand.addEventListener('connected', (ev) => {
+    handStates[i].handedness = ev.data?.handedness || null;
+  });
+  hand.addEventListener('disconnected', () => {
+    handStates[i].handedness = null;
+    if (handStates[i].grabbing) {
+      calibrator.endGrab(`hand-${i}`);
+    }
+    handStates[i].grabbing = false;
+    handStates[i].pinching = false;
+  });
   scene.add(hand);
   hands.push(hand);
 
@@ -469,12 +542,14 @@ btnEnterAR.addEventListener('click', async () => {
 
     session.addEventListener('end', () => {
       currentSession = null;
+      needsInitialPlacement = false;
+      xrPanelMode = 'play';
       calibrator.finish();
       syncAlignButtonLabel();
       desktopPiano.setVisible(true);
       xrPanel.setVisible(false);
       pianoGroup.position.set(0, 0, 0);
-      pianoGroup.rotation.set(0, 0, 0);
+      pianoGroup.rotation.set(0, 0, THREE.MathUtils.degToRad(calibrator.rollDeg), 'YXZ');
       renderer.setClearColor(0x0b1118, 1);
       overlayEl.style.display = 'flex';
       handTipMarkers.forEach((m) => { m.visible = false; });
@@ -492,10 +567,13 @@ btnEnterAR.addEventListener('click', async () => {
     desktopPiano.setVisible(false);
     xrPanel.setVisible(true);
 
-    // Default initial tabletop/piano placement in front of standing/seated player
+    // Default placement before first XR frame snaps directly to seated gaze
     pianoGroup.position.set(0, 0.74, -0.58);
-    pianoGroup.rotation.set(0, 0, 0);
-    calibrator.start();
+    pianoGroup.rotation.set(0, 0, THREE.MathUtils.degToRad(calibrator.rollDeg), 'YXZ');
+    needsInitialPlacement = true;
+    xrPanelMode = 'play';
+    xrSongPage = Math.floor(currentSongIndex / 6);
+    calibrator.startHandPlacement();
     syncAlignButtonLabel();
 
     // Mute reference synth by default in AR over acoustic piano (toggleable on XRPanel)
@@ -517,9 +595,10 @@ window.addEventListener('resize', () => {
   renderer.setSize(window.innerWidth, window.innerHeight);
 });
 
-function updateXRInputs(nowMs) {
+function updateXRInputs(nowMs, dt) {
   let hoveredBtn = null;
   let hoveredHandle = null;
+  const handPositions = [null, null];
 
   for (let i = 0; i < hands.length; i++) {
     const hand = hands[i];
@@ -530,28 +609,27 @@ function updateXRInputs(nowMs) {
 
     if (tipJoint && tipJoint.visible) {
       tipJoint.getWorldPosition(_tipWorldPos);
+      handPositions[i] = _tipWorldPos.clone();
       marker.visible = true;
       marker.position.copy(_tipWorldPos);
 
-      // Direct finger poke works in both Play Mode and Align Mode
+      // Direct finger poke works across all panel modes
       xrPanel.checkHandPoke(_tipWorldPos, nowMs);
 
-      if (thumbJoint && thumbJoint.visible) {
+      if (calibrator.isAlignMode && thumbJoint && thumbJoint.visible) {
         thumbJoint.getWorldPosition(_thumbWorldPos);
         const pinchDist = _tipWorldPos.distanceTo(_thumbWorldPos);
         _pinchMidPos.addVectors(_tipWorldPos, _thumbWorldPos).multiplyScalar(0.5);
 
-        // Hysteresis prevents pinch flicker while dragging orbs
-        if (!hState.pinching && pinchDist < 0.032) {
+        // Tight pinch thresholds + dead-zone so letting go never jerks the virtual keys
+        if (!hState.pinching && pinchDist < 0.024) {
           hState.pinching = true;
-          if (calibrator.active) {
-            const near = calibrator.findNearestHandle(_pinchMidPos, 0.095);
-            if (near) {
-              calibrator.beginGrab(near.handleId, _pinchMidPos, `hand-${i}`, null);
-              hState.grabbing = true;
-            }
+          const near = calibrator.findNearestHandle(_pinchMidPos, 0.085);
+          if (near) {
+            calibrator.beginGrab(near.handleId, _pinchMidPos, `hand-${i}`, null);
+            hState.grabbing = true;
           }
-        } else if (hState.pinching && pinchDist > 0.048) {
+        } else if (hState.pinching && pinchDist > 0.033) {
           hState.pinching = false;
           if (hState.grabbing) {
             calibrator.endGrab(`hand-${i}`);
@@ -559,11 +637,18 @@ function updateXRInputs(nowMs) {
           }
         }
 
-        if (hState.grabbing && calibrator.active) {
+        // Freeze movement in the 2.7cm..3.3cm release dead-zone
+        if (hState.grabbing && pinchDist <= 0.027) {
           calibrator.updateGrab(`hand-${i}`, _pinchMidPos);
-        } else if (calibrator.active) {
+        } else if (!hState.grabbing) {
           const nearHover = calibrator.findNearestHandle(_tipWorldPos, 0.085);
           if (nearHover) hoveredHandle = nearHover.handleId;
+        }
+      } else if (!calibrator.isAlignMode) {
+        hState.pinching = false;
+        if (hState.grabbing) {
+          calibrator.endGrab(`hand-${i}`);
+          hState.grabbing = false;
         }
       }
 
@@ -578,6 +663,16 @@ function updateXRInputs(nowMs) {
     }
   }
 
+  if (calibrator.isPlacingHands) {
+    const placed = calibrator.updateHandPlacement(
+      handPositions[0],
+      handPositions[1],
+      renderer.xr.getCamera(),
+      dt
+    );
+    if (placed) syncAlignButtonLabel();
+  }
+
   for (let i = 0; i < controllers.length; i++) {
     const { ctrl, rayLine } = controllers[i];
     const cState = controllerStates[i];
@@ -587,7 +682,7 @@ function updateXRInputs(nowMs) {
     ctrl.getWorldQuaternion(_rayQuat);
     _rayDir.set(0, 0, -1).applyQuaternion(_rayQuat).normalize();
 
-    if (cState.grabbing && calibrator.active) {
+    if (cState.grabbing && calibrator.isAlignMode) {
       if (cState.mode === 'direct') {
         calibrator.updateGrab(`ctrl-${i}`, _rayOrigin);
       } else if (cState.mode === 'ray') {
@@ -598,7 +693,7 @@ function updateXRInputs(nowMs) {
       const panelHit = xrPanel.raycastFromController(_rayOrigin, _rayDir);
       if (panelHit && panelHit.buttonId) {
         hoveredBtn = panelHit.buttonId;
-      } else if (calibrator.active) {
+      } else if (calibrator.isAlignMode) {
         const near = calibrator.findNearestHandle(_rayOrigin, 0.11);
         if (near) {
           hoveredHandle = near.handleId;
@@ -620,8 +715,19 @@ renderer.setAnimationLoop(() => {
   noteHighway.update(playback.song, playback.currentTime);
 
   if (currentSession) {
-    updateXRInputs(performance.now());
+    if (needsInitialPlacement) {
+      calibrator.bringInFrontOfCamera(renderer.xr.getCamera());
+      needsInitialPlacement = false;
+    }
+
+    updateXRInputs(performance.now(), dt);
+
+    let activePanelMode = xrPanelMode;
+    if (calibrator.isPlacingHands) activePanelMode = 'placeHands';
+    else if (calibrator.isAlignMode) activePanelMode = 'align';
+
     xrPanel.render({
+      panelMode: activePanelMode,
       songTitle: playback.song?.title || 'No Song Loaded',
       isPlaying: playback.isPlaying,
       currentTime: playback.currentTime,
@@ -629,9 +735,14 @@ renderer.setAnimationLoop(() => {
       speed: playback.speed,
       tiltDeg: noteHighway.tiltDeg,
       pianoWidth: calibrator.width,
+      rollDeg: calibrator.rollDeg,
+      steadyProgress: calibrator.steadyProgress,
+      handsDetectedCount: calibrator.handsDetectedCount,
+      songs: songList,
+      currentSongIndex,
+      songPage: xrSongPage,
       audioEnabled: playback.audioEnabled,
-      calibrating: calibrator.active,
-      statusText: calibrator.statusText,
+      calibrating: calibrator.isAlignMode,
     });
   } else {
     controls.update();

@@ -133,7 +133,9 @@ export async function fetchSongList() {
   }
 
   const local = await listLocalMidiEntries();
-  return [...builtIn, ...local];
+  return [...builtIn, ...local].sort((a, b) =>
+    a.title.localeCompare(b.title, undefined, { sensitivity: 'base' })
+  );
 }
 
 export function parseMidiArrayBuffer(arrayBuffer, meta = {}) {
