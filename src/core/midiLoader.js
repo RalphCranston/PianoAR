@@ -118,22 +118,92 @@ export async function deleteLocalMidiFile(id) {
   });
 }
 
+function detectGitHubRepo() {
+  if (typeof window === 'undefined' || !window.location) return null;
+  const host = window.location.hostname || '';
+  if (!host.endsWith('.github.io')) return null;
+  const owner = host.replace(/\.github\.io$/i, '');
+  const parts = (window.location.pathname || '').split('/').filter(Boolean);
+  const repo = parts[0] || 'PianoAR';
+  if (!owner || !repo) return null;
+  return { owner, repo };
+}
+
+async function fetchGitHubFolderMidis(owner, repo, folderPath, preferRelativePagesUrl) {
+  try {
+    const apiUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${folderPath}`;
+    const res = await fetch(apiUrl, { cache: 'no-store' });
+    if (!res.ok) return [];
+    const items = await res.json();
+    if (!Array.isArray(items)) return [];
+
+    return items
+      .filter((item) => item && item.type === 'file' && /\.(mid|midi)$/i.test(item.name))
+      .map((item) => ({
+        id: `builtin:${item.name}`,
+        filename: item.name,
+        title: cleanTitleFromFilename(item.name),
+        file: preferRelativePagesUrl
+          ? `./songs/${encodeURIComponent(item.name)}`
+          : item.download_url,
+        fallbackUrl: item.download_url || null,
+        isLocal: false,
+      }));
+  } catch {
+    return [];
+  }
+}
+
 export async function fetchSongList() {
-  let builtIn = [];
+  const byKey = new Map();
+
+  const addEntry = (entry, overwrite = false) => {
+    const rawName = entry.filename || decodeURIComponent((entry.file || '').split('/').pop() || entry.id || entry.title);
+    const key = rawName.toLowerCase();
+    if (!byKey.has(key) || overwrite) {
+      byKey.set(key, entry);
+    }
+  };
+
+  // 1. Fast static manifest (works offline, in local dev, or if GitHub API is rate-limited)
   try {
     const res = await fetch('./songs.json', { cache: 'no-store' });
     if (res.ok) {
       const json = await res.json();
       if (Array.isArray(json)) {
-        builtIn = json.map((item) => ({ ...item, isLocal: false }));
+        for (const item of json) {
+          addEntry({ ...item, isLocal: false }, false);
+        }
       }
     }
   } catch {
-    builtIn = [];
+    // ignore manifest error
+  }
+
+  // 2. Live GitHub Contents API auto-discovery when hosted on GitHub Pages:
+  // picks up any .mid/.midi files dropped into public/songs or docs/songs without rebuilding!
+  const gh = detectGitHubRepo();
+  if (gh) {
+    const [docsResult, publicResult] = await Promise.allSettled([
+      fetchGitHubFolderMidis(gh.owner, gh.repo, 'docs/songs', true),
+      fetchGitHubFolderMidis(gh.owner, gh.repo, 'public/songs', false),
+    ]);
+
+    if (docsResult.status === 'fulfilled') {
+      for (const item of docsResult.value) {
+        addEntry(item, true);
+      }
+    }
+    if (publicResult.status === 'fulfilled') {
+      for (const item of publicResult.value) {
+        // Prefer docs/songs relative URL if already present; otherwise stream directly from GitHub raw URL
+        addEntry(item, false);
+      }
+    }
   }
 
   const local = await listLocalMidiEntries();
-  return [...builtIn, ...local].sort((a, b) =>
+  return [...byKey.values(), ...local].sort((a, b) =>
     a.title.localeCompare(b.title, undefined, { sensitivity: 'base' })
   );
 }
@@ -232,7 +302,10 @@ export async function loadSong(entry) {
   if (entry.isLocal) {
     buffer = await getLocalMidiBuffer(entry.id);
   } else {
-    const res = await fetch(entry.file);
+    let res = await fetch(entry.file);
+    if (!res.ok && entry.fallbackUrl) {
+      res = await fetch(entry.fallbackUrl);
+    }
     if (!res.ok) {
       throw new Error(`Failed to fetch ${entry.file} (${res.status})`);
     }

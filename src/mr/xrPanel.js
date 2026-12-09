@@ -424,9 +424,9 @@ export class XRPanel {
 
     ctx.textAlign = 'left';
     ctx.fillStyle = '#cce5f2';
-    ctx.font = '500 21px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.font = '500 20px -apple-system, BlinkMacSystemFont, sans-serif';
     ctx.fillText(
-      'Drag C4 orb to move • Drag C2/C6 to rotate • Nudges: 2 mm / 0.25°',
+      'Twist Y/Z knobs • Pull end levers ↑↓ • Push/Pull center handle (10:1 fine gear)',
       24,
       74
     );

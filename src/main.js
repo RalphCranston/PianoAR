@@ -409,6 +409,32 @@ const _tipWorldPos = new THREE.Vector3();
 const _thumbWorldPos = new THREE.Vector3();
 const _pinchMidPos = new THREE.Vector3();
 const _rayTargetPos = new THREE.Vector3();
+const _jointA = new THREE.Vector3();
+const _jointB = new THREE.Vector3();
+const _twistVec = new THREE.Vector3();
+const _invPianoQuat = new THREE.Quaternion();
+
+function getHandTwistAngle(hand) {
+  const jA = hand.joints?.['index-finger-metacarpal'] || hand.joints?.['index-finger-phalanx-proximal'];
+  const jB = hand.joints?.['pinky-finger-metacarpal'] || hand.joints?.['thumb-metacarpal'];
+  if (!jA || !jB || !jA.visible || !jB.visible) return null;
+
+  jA.getWorldPosition(_jointA);
+  jB.getWorldPosition(_jointB);
+  _twistVec.subVectors(_jointA, _jointB);
+  if (_twistVec.lengthSq() < 1e-5) return null;
+
+  pianoGroup.getWorldQuaternion(_invPianoQuat).invert();
+  _twistVec.applyQuaternion(_invPianoQuat);
+  return Math.atan2(_twistVec.y, _twistVec.x);
+}
+
+function getControllerTwistAngle(ctrlQuat) {
+  _twistVec.set(0, 1, 0).applyQuaternion(ctrlQuat);
+  pianoGroup.getWorldQuaternion(_invPianoQuat).invert();
+  _twistVec.applyQuaternion(_invPianoQuat);
+  return Math.atan2(_twistVec.y, _twistVec.x);
+}
 
 for (let i = 0; i < 2; i++) {
   const ctrl = renderer.xr.getController(i);
@@ -435,9 +461,10 @@ for (let i = 0; i < 2; i++) {
     }
 
     if (calibrator.isAlignMode && !isHandSource) {
+      const twist = getControllerTwistAngle(_rayQuat);
       const near = calibrator.findNearestHandle(_rayOrigin, 0.11);
       if (near) {
-        calibrator.beginGrab(near.handleId, _rayOrigin, `ctrl-${i}`, null);
+        calibrator.beginGrab(near.handleId, _rayOrigin, `ctrl-${i}`, null, twist);
         controllerStates[i].grabbing = true;
         controllerStates[i].mode = 'direct';
         return;
@@ -445,7 +472,7 @@ for (let i = 0; i < 2; i++) {
 
       const hit = calibrator.raycastHandle(_rayOrigin, _rayDir);
       if (hit) {
-        calibrator.beginGrab(hit.handleId, hit.point, `ctrl-${i}`, hit.distance);
+        calibrator.beginGrab(hit.handleId, hit.point, `ctrl-${i}`, hit.distance, twist);
         controllerStates[i].grabbing = true;
         controllerStates[i].mode = 'ray';
         controllerStates[i].rayDistance = hit.distance;
@@ -622,11 +649,12 @@ function updateXRInputs(nowMs, dt) {
         _pinchMidPos.addVectors(_tipWorldPos, _thumbWorldPos).multiplyScalar(0.5);
 
         // Tight pinch thresholds + dead-zone so letting go never jerks the virtual keys
+        const handTwist = getHandTwistAngle(hand);
         if (!hState.pinching && pinchDist < 0.024) {
           hState.pinching = true;
-          const near = calibrator.findNearestHandle(_pinchMidPos, 0.085);
+          const near = calibrator.findNearestHandle(_pinchMidPos, 0.095);
           if (near) {
-            calibrator.beginGrab(near.handleId, _pinchMidPos, `hand-${i}`, null);
+            calibrator.beginGrab(near.handleId, _pinchMidPos, `hand-${i}`, null, handTwist);
             hState.grabbing = true;
           }
         } else if (hState.pinching && pinchDist > 0.033) {
@@ -639,9 +667,9 @@ function updateXRInputs(nowMs, dt) {
 
         // Freeze movement in the 2.7cm..3.3cm release dead-zone
         if (hState.grabbing && pinchDist <= 0.027) {
-          calibrator.updateGrab(`hand-${i}`, _pinchMidPos);
+          calibrator.updateGrab(`hand-${i}`, _pinchMidPos, handTwist);
         } else if (!hState.grabbing) {
-          const nearHover = calibrator.findNearestHandle(_tipWorldPos, 0.085);
+          const nearHover = calibrator.findNearestHandle(_tipWorldPos, 0.095);
           if (nearHover) hoveredHandle = nearHover.handleId;
         }
       } else if (!calibrator.isAlignMode) {
@@ -683,11 +711,12 @@ function updateXRInputs(nowMs, dt) {
     _rayDir.set(0, 0, -1).applyQuaternion(_rayQuat).normalize();
 
     if (cState.grabbing && calibrator.isAlignMode) {
+      const twist = getControllerTwistAngle(_rayQuat);
       if (cState.mode === 'direct') {
-        calibrator.updateGrab(`ctrl-${i}`, _rayOrigin);
+        calibrator.updateGrab(`ctrl-${i}`, _rayOrigin, twist);
       } else if (cState.mode === 'ray') {
         _rayTargetPos.copy(_rayOrigin).addScaledVector(_rayDir, cState.rayDistance);
-        calibrator.updateGrab(`ctrl-${i}`, _rayTargetPos);
+        calibrator.updateGrab(`ctrl-${i}`, _rayTargetPos, twist);
       }
     } else {
       const panelHit = xrPanel.raycastFromController(_rayOrigin, _rayDir);

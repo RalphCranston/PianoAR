@@ -10,16 +10,25 @@ import {
 const STORAGE_KEY = 'piano-ar-calibration-v1';
 const UP = new THREE.Vector3(0, 1, 0);
 
-const C2_KEY = getKeyInfo(36);
 const C4_KEY = getKeyInfo(60);
-const C6_KEY = getKeyInfo(84);
+
+// High gear ratios: large deliberate hand movement -> tiny, precise virtual key adjustment
+const GEAR_PUSH_PULL_Z = 0.10;          // 10 cm push/pull -> 1.0 cm forward/back
+const GEAR_PUSH_PULL_X = 0.08;          // 10 cm sideways slide -> 0.8 cm left/right
+const GEAR_LEVER_END_Y = 0.10;          // 10 cm lever pull -> 1.0 cm end lift
+const GEAR_KNOB_METERS_PER_RAD = 0.010 / Math.PI; // 180° twist -> 1.0 cm (18° -> 1 mm)
+const LEVER_NORM_X = 0.44;              // Left/right end lever placement (±44% of width)
 
 export function loadSavedCalibration() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (typeof parsed.width === 'number' || typeof parsed.rollDeg === 'number' || typeof parsed.tiltDeg === 'number') {
+    if (
+      typeof parsed.width === 'number' ||
+      typeof parsed.rollDeg === 'number' ||
+      typeof parsed.tiltDeg === 'number'
+    ) {
       return parsed;
     }
   } catch {
@@ -60,7 +69,7 @@ function makeTextSprite(text, bgColor = 'rgba(10, 20, 34, 0.88)', borderColor = 
   ctx.stroke();
 
   ctx.fillStyle = '#f2fbff';
-  ctx.font = 'bold 26px -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.font = 'bold 24px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText(text, 128, 33);
@@ -111,9 +120,10 @@ export class Calibrator {
 
     this.handles = [];
     this._raycaster = new THREE.Raycaster();
+    this._invPianoMat = new THREE.Matrix4();
 
     this._buildGhostBlackKeys();
-    this._buildGrabHandles();
+    this._buildMechanicalControls();
     this.setWidth(this.width);
     this.pianoGroup.rotation.z = THREE.MathUtils.degToRad(this.rollDeg);
   }
@@ -163,54 +173,194 @@ export class Calibrator {
     this.alignGroup.add(this.labelA0, this.labelC8);
   }
 
-  _buildGrabHandles() {
-    const configs = [
-      { id: 'move', key: C4_KEY, label: 'MOVE (C4)', color: 0x38e8ff, radius: 0.024 },
-      { id: 'rotLeft', key: C2_KEY, label: 'ROTATE (C2)', color: 0xffaa33, radius: 0.021 },
-      { id: 'rotRight', key: C6_KEY, label: 'ROTATE (C6)', color: 0xffaa33, radius: 0.021 },
+  _createTwistKnob(id, labelText, baseColor, borderHex) {
+    const holder = new THREE.Group();
+
+    // Base collar
+    const collar = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.030, 0.033, 0.008, 24),
+      new THREE.MeshBasicMaterial({ color: 0x101c2d, transparent: true, opacity: 0.9 })
+    );
+    collar.rotation.x = Math.PI * 0.5;
+    collar.position.z = -0.008;
+    holder.add(collar);
+
+    // Rotating fluted dial (faces toward player +Z)
+    const dialGroup = new THREE.Group();
+    const dialMat = new THREE.MeshBasicMaterial({
+      color: baseColor,
+      transparent: true,
+      opacity: 0.90,
+    });
+    const dial = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.025, 0.027, 0.022, 16),
+      dialMat
+    );
+    dial.rotation.x = Math.PI * 0.5;
+    dialGroup.add(dial);
+
+    // Bright white pointer notch so twisting is visually unmistakable
+    const notch = new THREE.Mesh(
+      new THREE.BoxGeometry(0.006, 0.020, 0.006),
+      new THREE.MeshBasicMaterial({ color: 0xffffff })
+    );
+    notch.position.set(0, 0.011, 0.012);
+    dialGroup.add(notch);
+
+    const rim = new THREE.Mesh(
+      new THREE.RingGeometry(0.027, 0.032, 28),
+      new THREE.MeshBasicMaterial({
+        color: baseColor,
+        transparent: true,
+        opacity: 0.65,
+        side: THREE.DoubleSide,
+      })
+    );
+    rim.position.z = 0.002;
+    dialGroup.add(rim);
+
+    // Invisible larger hit sphere for comfortable raycast / grab
+    const hitSphere = new THREE.Mesh(
+      new THREE.SphereGeometry(0.038, 12, 12),
+      new THREE.MeshBasicMaterial({ visible: false })
+    );
+    dialGroup.add(hitSphere);
+    holder.add(dialGroup);
+
+    const label = makeTextSprite(labelText, 'rgba(10, 18, 30, 0.92)', borderHex);
+    label.position.set(0, 0.052, 0);
+    holder.add(label);
+
+    this.alignGroup.add(holder);
+    return {
+      id,
+      kind: 'knob',
+      baseColor,
+      holder,
+      visualPart: dialGroup,
+      accentMesh: dial,
+      ringMesh: rim,
+      hitTarget: hitSphere,
+      dialAngle: 0,
+    };
+  }
+
+  _createPushPullHandle() {
+    const holder = new THREE.Group();
+    const baseColor = 0x38e8ff;
+
+    // Guide rail along local Z
+    const rail = new THREE.Mesh(
+      new THREE.BoxGeometry(0.012, 0.006, 0.09),
+      new THREE.MeshBasicMaterial({ color: 0x1b334d, transparent: true, opacity: 0.85 })
+    );
+    rail.position.set(0, -0.014, 0);
+    holder.add(rail);
+
+    // Sliding T-bar handle
+    const sliderGroup = new THREE.Group();
+    const barMat = new THREE.MeshBasicMaterial({
+      color: baseColor,
+      transparent: true,
+      opacity: 0.92,
+    });
+    const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.011, 0.011, 0.11, 16), barMat);
+    bar.rotation.z = Math.PI * 0.5;
+    sliderGroup.add(bar);
+
+    const stem = new THREE.Mesh(
+      new THREE.BoxGeometry(0.014, 0.022, 0.014),
+      new THREE.MeshBasicMaterial({ color: 0x8ef3ff, transparent: true, opacity: 0.85 })
+    );
+    stem.position.set(0, -0.008, 0);
+    sliderGroup.add(stem);
+
+    const hitSphere = new THREE.Mesh(
+      new THREE.SphereGeometry(0.048, 12, 12),
+      new THREE.MeshBasicMaterial({ visible: false })
+    );
+    sliderGroup.add(hitSphere);
+    holder.add(sliderGroup);
+
+    const label = makeTextSprite('PUSH / PULL', 'rgba(10, 18, 30, 0.92)', '#38e8ff');
+    label.position.set(0, 0.048, 0);
+    holder.add(label);
+
+    this.alignGroup.add(holder);
+    return {
+      id: 'pushPull',
+      kind: 'pushPull',
+      baseColor,
+      holder,
+      visualPart: sliderGroup,
+      accentMesh: bar,
+      ringMesh: stem,
+      hitTarget: hitSphere,
+    };
+  }
+
+  _createEndLever(id, labelText) {
+    const holder = new THREE.Group();
+    const baseColor = 0xffaa33;
+
+    // Pivot housing
+    const base = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.016, 0.018, 0.022, 16),
+      new THREE.MeshBasicMaterial({ color: 0x1c2536, transparent: true, opacity: 0.92 })
+    );
+    base.rotation.z = Math.PI * 0.5;
+    holder.add(base);
+
+    // Lever arm pivoting around X (tilts up/down as you pull/push)
+    const armPivot = new THREE.Group();
+    const armMat = new THREE.MeshBasicMaterial({
+      color: baseColor,
+      transparent: true,
+      opacity: 0.92,
+    });
+    const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.007, 0.007, 0.075, 12), armMat);
+    rod.rotation.x = Math.PI * 0.5;
+    rod.position.set(0, 0, 0.037);
+    armPivot.add(rod);
+
+    const tipBall = new THREE.Mesh(new THREE.SphereGeometry(0.020, 18, 18), armMat);
+    tipBall.position.set(0, 0, 0.078);
+    armPivot.add(tipBall);
+
+    const hitSphere = new THREE.Mesh(
+      new THREE.SphereGeometry(0.044, 12, 12),
+      new THREE.MeshBasicMaterial({ visible: false })
+    );
+    hitSphere.position.set(0, 0, 0.078);
+    armPivot.add(hitSphere);
+
+    holder.add(armPivot);
+
+    const label = makeTextSprite(labelText, 'rgba(10, 18, 30, 0.92)', '#ffaa33');
+    label.position.set(0, 0.052, 0.055);
+    holder.add(label);
+
+    this.alignGroup.add(holder);
+    return {
+      id,
+      kind: 'lever',
+      baseColor,
+      holder,
+      visualPart: armPivot,
+      accentMesh: tipBall,
+      ringMesh: rod,
+      hitTarget: hitSphere,
+    };
+  }
+
+  _buildMechanicalControls() {
+    this.handles = [
+      this._createPushPullHandle(),
+      this._createTwistKnob('knobY', 'TWIST: Y ↑↓', 0x2de2e6, '#2de2e6'),
+      this._createTwistKnob('knobZ', 'TWIST: Z ↕', 0x7a8cff, '#7a8cff'),
+      this._createEndLever('leverLeft', 'LEFT END ↑↓'),
+      this._createEndLever('leverRight', 'RIGHT END ↑↓'),
     ];
-
-    for (const cfg of configs) {
-      const holder = new THREE.Group();
-      const sphere = new THREE.Mesh(
-        new THREE.SphereGeometry(cfg.radius, 20, 20),
-        new THREE.MeshBasicMaterial({
-          color: cfg.color,
-          transparent: true,
-          opacity: 0.90,
-        })
-      );
-      const ring = new THREE.Mesh(
-        new THREE.RingGeometry(cfg.radius * 1.25, cfg.radius * 1.55, 28),
-        new THREE.MeshBasicMaterial({
-          color: cfg.color,
-          transparent: true,
-          opacity: 0.55,
-          side: THREE.DoubleSide,
-        })
-      );
-      ring.rotation.x = -Math.PI * 0.5;
-      ring.position.y = -0.02;
-
-      const label = makeTextSprite(
-        cfg.label,
-        'rgba(10, 18, 30, 0.90)',
-        cfg.id === 'move' ? '#38e8ff' : '#ffaa33'
-      );
-      label.position.set(0, 0.044, 0);
-
-      holder.add(sphere, ring, label);
-      this.alignGroup.add(holder);
-
-      this.handles.push({
-        id: cfg.id,
-        key: cfg.key,
-        baseColor: cfg.color,
-        holder,
-        sphere,
-        ring,
-      });
-    }
   }
 
   _rebuildGhostOutline() {
@@ -269,8 +419,21 @@ export class Calibrator {
     this.labelA0.position.set(-halfW + 0.02, 0.025, DEFAULT_KEY_DEPTH + 0.025);
     this.labelC8.position.set(halfW - 0.02, 0.025, DEFAULT_KEY_DEPTH + 0.025);
 
+    // Position mechanical controls cleanly along the front edge of the keybed
+    const c4X = C4_KEY.normX * w;
+    const frontZ = DEFAULT_KEY_DEPTH + 0.045;
     for (const h of this.handles) {
-      h.holder.position.set(h.key.normX * w, 0.048, 0.085);
+      if (h.id === 'pushPull') {
+        h.holder.position.set(c4X, 0.045, frontZ);
+      } else if (h.id === 'knobY') {
+        h.holder.position.set(c4X - 0.165, 0.052, DEFAULT_KEY_DEPTH + 0.032);
+      } else if (h.id === 'knobZ') {
+        h.holder.position.set(c4X + 0.165, 0.052, DEFAULT_KEY_DEPTH + 0.032);
+      } else if (h.id === 'leverLeft') {
+        h.holder.position.set(-w * LEVER_NORM_X, 0.045, DEFAULT_KEY_DEPTH + 0.012);
+      } else if (h.id === 'leverRight') {
+        h.holder.position.set(w * LEVER_NORM_X, 0.045, DEFAULT_KEY_DEPTH + 0.012);
+      }
     }
   }
 
@@ -302,7 +465,7 @@ export class Calibrator {
     this.activeGrab = null;
     this.hoveredHandleId = null;
     this.alignGroup.visible = true;
-    this.statusText = 'Align Mode: Drag orbs or nudge below';
+    this.statusText = 'Align Mode: Twist knobs, pull levers, or nudge below';
   }
 
   startAlign() {
@@ -315,12 +478,23 @@ export class Calibrator {
     this.hoveredHandleId = null;
     this.alignGroup.visible = false;
     this.statusText = '';
+    this._resetHandleVisualOffsets();
     this._updateHandleVisuals();
     this._persist();
   }
 
   cancel() {
     this.finish();
+  }
+
+  _resetHandleVisualOffsets() {
+    for (const h of this.handles) {
+      if (h.kind === 'pushPull') {
+        h.visualPart.position.set(0, 0, 0);
+      } else if (h.kind === 'lever') {
+        h.visualPart.rotation.x = 0;
+      }
+    }
   }
 
   placeOverHands(pointA, pointB, camera) {
@@ -442,22 +616,19 @@ export class Calibrator {
       const grabbed = this.activeGrab?.handleId === h.id;
       const hovered = this.hoveredHandleId === h.id;
       if (grabbed) {
-        h.sphere.material.color.setHex(0xffffff);
-        h.sphere.scale.setScalar(1.26);
-        h.ring.material.opacity = 0.95;
+        h.accentMesh.material.color.setHex(0xffffff);
+        h.visualPart.scale.setScalar(1.16);
       } else if (hovered) {
-        h.sphere.material.color.setHex(0xc8f7ff);
-        h.sphere.scale.setScalar(1.15);
-        h.ring.material.opacity = 0.85;
+        h.accentMesh.material.color.setHex(0xc8f7ff);
+        h.visualPart.scale.setScalar(1.08);
       } else {
-        h.sphere.material.color.setHex(h.baseColor);
-        h.sphere.scale.setScalar(1.0);
-        h.ring.material.opacity = 0.55;
+        h.accentMesh.material.color.setHex(h.baseColor);
+        h.visualPart.scale.setScalar(1.0);
       }
     }
   }
 
-  findNearestHandle(worldPos, maxRadius = 0.085) {
+  findNearestHandle(worldPos, maxRadius = 0.095) {
     if (this.mode !== 'align' || !worldPos) return null;
     this.pianoGroup.updateMatrixWorld(true);
     const tmp = new THREE.Vector3();
@@ -465,7 +636,7 @@ export class Calibrator {
     let bestDist = maxRadius;
 
     for (const h of this.handles) {
-      h.sphere.getWorldPosition(tmp);
+      h.hitTarget.getWorldPosition(tmp);
       const d = tmp.distanceTo(worldPos);
       if (d < bestDist) {
         bestDist = d;
@@ -479,11 +650,11 @@ export class Calibrator {
     if (this.mode !== 'align') return null;
     this.pianoGroup.updateMatrixWorld(true);
     this._raycaster.set(rayOrigin, rayDir);
-    const spheres = this.handles.map((h) => h.sphere);
-    const hits = this._raycaster.intersectObjects(spheres, false);
+    const targets = this.handles.map((h) => h.hitTarget);
+    const hits = this._raycaster.intersectObjects(targets, false);
     if (hits.length === 0) return null;
     const hit = hits[0];
-    const matched = this.handles.find((h) => h.sphere === hit.object);
+    const matched = this.handles.find((h) => h.hitTarget === hit.object);
     if (!matched) return null;
     return {
       handleId: matched.id,
@@ -492,79 +663,163 @@ export class Calibrator {
     };
   }
 
-  beginGrab(handleId, grabWorldPos, grabberId, rayDistance = null) {
+  _worldToPianoLocal(worldPt) {
+    this.pianoGroup.updateMatrixWorld(true);
+    this._invPianoMat.copy(this.pianoGroup.matrixWorld).invert();
+    return worldPt.clone().applyMatrix4(this._invPianoMat);
+  }
+
+  beginGrab(handleId, grabWorldPos, grabberId, rayDistance = null, twistAngle = null) {
     if (this.mode !== 'align') return false;
     const handle = this.handles.find((h) => h.id === handleId);
     if (!handle) return false;
 
     this.pianoGroup.updateMatrixWorld(true);
-    const handleWorld = handle.sphere.getWorldPosition(new THREE.Vector3());
-    const grabOffset = handleWorld.clone().sub(grabWorldPos);
+    const grabLocal = this._worldToPianoLocal(grabWorldPos);
+    const handleLocal = handle.holder.position.clone();
+    const orbitAngle = Math.atan2(grabLocal.y - handleLocal.y, grabLocal.x - handleLocal.x);
 
-    const c4Local = new THREE.Vector3(C4_KEY.normX * this.width, 0, 0.085);
-    const pivotWorld = c4Local.clone().applyMatrix4(this.pianoGroup.matrixWorld);
+    // Opposite-end pivot world position for left/right end levers
+    const oppNormX = handleId === 'leverLeft' ? LEVER_NORM_X : -LEVER_NORM_X;
+    const oppLocal = new THREE.Vector3(oppNormX * this.width, 0, DEFAULT_KEY_DEPTH * 0.5);
+    const oppPivotWorld = oppLocal.clone().applyMatrix4(this.pianoGroup.matrixWorld);
 
     this.activeGrab = {
       handleId,
+      kind: handle.kind,
+      handle,
       grabberId,
       rayDistance,
-      grabOffset,
-      pivotWorld,
-      grabStartHandleWorld: handleWorld,
-      pianoStartPos: this.pianoGroup.position.clone(),
-      lastGrabWorldPos: grabWorldPos.clone(),
+      startGrabWorld: grabWorldPos.clone(),
+      lastGrabWorld: grabWorldPos.clone(),
+      startPianoPos: this.pianoGroup.position.clone(),
+      startPianoYaw: this.pianoGroup.rotation.y,
+      startRollDeg: this.rollDeg,
+      lastTwistAngle: twistAngle,
+      lastOrbitAngle: orbitAngle,
+      oppLocal,
+      oppPivotWorld,
     };
     this._updateHandleVisuals();
     return true;
   }
 
-  updateGrab(grabberId, grabWorldPos) {
+  updateGrab(grabberId, grabWorldPos, twistAngle = null) {
     if (this.mode !== 'align' || !this.activeGrab) return false;
     if (this.activeGrab.grabberId !== grabberId) return false;
 
-    // Guard against single-frame Quest tracking jumps that would fling the piano
-    if (grabWorldPos.distanceTo(this.activeGrab.lastGrabWorldPos) > 0.18) {
+    // Guard against single-frame tracking glitches
+    if (grabWorldPos.distanceTo(this.activeGrab.lastGrabWorld) > 0.18) {
       this.endGrab(grabberId);
       return false;
     }
-    this.activeGrab.lastGrabWorldPos.copy(grabWorldPos);
+    this.activeGrab.lastGrabWorld.copy(grabWorldPos);
 
-    const targetWorld = grabWorldPos.clone().add(this.activeGrab.grabOffset);
+    const g = this.activeGrab;
 
-    if (this.activeGrab.handleId === 'move') {
-      const delta = targetWorld.sub(this.activeGrab.grabStartHandleWorld);
-      const desiredPos = this.activeGrab.pianoStartPos.clone().add(delta);
-      this.pianoGroup.position.lerp(desiredPos, 0.45);
+    if (g.kind === 'pushPull') {
+      // Measure hand displacement projected into piano's local X and Z axes
+      const deltaWorld = new THREE.Vector3().subVectors(grabWorldPos, g.startGrabWorld);
+      const yaw = g.startPianoYaw;
+      const cos = Math.cos(yaw);
+      const sin = Math.sin(yaw);
+
+      const localDx = deltaWorld.x * cos - deltaWorld.z * sin;
+      const localDz = deltaWorld.x * sin + deltaWorld.z * cos;
+
+      const moveX = localDx * GEAR_PUSH_PULL_X;
+      const moveZ = localDz * GEAR_PUSH_PULL_Z;
+
+      this.pianoGroup.position.set(
+        g.startPianoPos.x + moveX * cos + moveZ * sin,
+        g.startPianoPos.y,
+        g.startPianoPos.z - moveX * sin + moveZ * cos
+      );
+
+      // Subtle tactile travel on the handle rail
+      g.handle.visualPart.position.set(
+        THREE.MathUtils.clamp(localDx * 0.25, -0.025, 0.025),
+        0,
+        THREE.MathUtils.clamp(localDz * 0.35, -0.032, 0.032)
+      );
       return true;
     }
 
-    const pivot = this.activeGrab.pivotWorld;
-    const v = new THREE.Vector3(targetWorld.x - pivot.x, 0, targetWorld.z - pivot.z);
-    if (v.lengthSq() < 0.008) return true;
+    if (g.kind === 'lever') {
+      // Moving lever up/down lifts/lowers THAT end by 10:1 while pivoting around the opposite end
+      const dyWorld = grabWorldPos.y - g.startGrabWorld.y;
+      const endDeltaY = dyWorld * GEAR_LEVER_END_Y;
+      const leverSpan = this.width * LEVER_NORM_X * 2;
+      const sign = g.handleId === 'leverLeft' ? -1 : 1;
+      const deltaRollDeg = THREE.MathUtils.radToDeg(Math.atan2(endDeltaY, leverSpan)) * sign;
+      const newRollDeg = THREE.MathUtils.clamp(g.startRollDeg + deltaRollDeg, -10, 10);
 
-    const xDir = v.normalize();
-    if (this.activeGrab.handleId === 'rotLeft') {
-      xDir.negate();
+      const rollRad = THREE.MathUtils.degToRad(newRollDeg);
+      const euler = new THREE.Euler(0, g.startPianoYaw, rollRad, 'YXZ');
+      const oppRotated = g.oppLocal.clone().applyEuler(euler);
+
+      this.rollDeg = newRollDeg;
+      this.pianoGroup.rotation.set(0, g.startPianoYaw, rollRad, 'YXZ');
+      this.pianoGroup.position.copy(g.oppPivotWorld).sub(oppRotated);
+
+      // Visual lever tilt feedback (up/down)
+      g.handle.visualPart.rotation.x = THREE.MathUtils.clamp(-dyWorld * 5.0, -0.75, 0.75);
+      return true;
     }
 
-    const targetYaw = Math.atan2(-xDir.z, xDir.x);
-    const curYaw = this.pianoGroup.rotation.y;
-    const newYaw = curYaw + shortestAngleDiff(curYaw, targetYaw) * 0.45;
-    const rollRad = THREE.MathUtils.degToRad(this.rollDeg);
+    if (g.kind === 'knob') {
+      // Combine wrist/controller roll twist OR circular cranking around the dial
+      let dAngle = 0;
+      if (typeof twistAngle === 'number' && typeof g.lastTwistAngle === 'number') {
+        dAngle = shortestAngleDiff(g.lastTwistAngle, twistAngle);
+      }
+      g.lastTwistAngle = twistAngle;
 
-    const euler = new THREE.Euler(0, newYaw, rollRad, 'YXZ');
-    const c4LocalRotated = new THREE.Vector3(C4_KEY.normX * this.width, 0, 0.085).applyEuler(euler);
+      // Also check circular cranking around knob center if hand is offset from center
+      const grabLocal = this._worldToPianoLocal(grabWorldPos);
+      const hPos = g.handle.holder.position;
+      const rx = grabLocal.x - hPos.x;
+      const ry = grabLocal.y - hPos.y;
+      const r = Math.hypot(rx, ry);
+      if (r > 0.018) {
+        const orbitAngle = Math.atan2(ry, rx);
+        const dOrbit = shortestAngleDiff(g.lastOrbitAngle, orbitAngle);
+        g.lastOrbitAngle = orbitAngle;
+        if (Math.abs(dOrbit) > Math.abs(dAngle)) {
+          dAngle = dOrbit;
+        }
+      }
 
-    this.pianoGroup.rotation.set(0, newYaw, rollRad, 'YXZ');
-    this.pianoGroup.position.copy(pivot).sub(c4LocalRotated);
-    return true;
+      // Clamp per-frame angle delta to keep ultra-smooth precision
+      dAngle = THREE.MathUtils.clamp(dAngle, -0.35, 0.35);
+      if (Math.abs(dAngle) < 0.001) return true;
+
+      g.handle.dialAngle += dAngle;
+      g.handle.visualPart.rotation.z = g.handle.dialAngle;
+
+      // Clockwise twist (negative math angle in XY facing +Z) -> positive adjustment
+      const deltaMeters = -dAngle * GEAR_KNOB_METERS_PER_RAD;
+      if (g.handleId === 'knobY') {
+        this.nudgePosition(0, deltaMeters, 0);
+      } else if (g.handleId === 'knobZ') {
+        this.nudgePosition(0, 0, deltaMeters);
+      }
+      return true;
+    }
+
+    return false;
   }
 
   endGrab(grabberId) {
     if (!this.activeGrab) return;
     if (grabberId && this.activeGrab.grabberId !== grabberId) return;
+    const endedKind = this.activeGrab.kind;
     this.activeGrab = null;
+    this._resetHandleVisualOffsets();
     this._updateHandleVisuals();
+    if (endedKind === 'lever') {
+      this._persist();
+    }
   }
 
   setHoveredHandle(handleId) {
